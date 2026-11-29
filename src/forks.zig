@@ -76,6 +76,17 @@ pub const sepolia_schedule = Schedule.init(.{
     .Amsterdam = 1791294816,
 });
 
+// Forks active at genesis are omitted from EIP-2124's checksum sequence.
+// eth-clients/hoodi@615af5e5c734f1515f1ee1b9f935220bb2601b50.
+pub const hoodi_amsterdam_time: u64 = 1797361944;
+pub const hoodi_schedule = Schedule.init(.{
+    .Prague = 1742999832,
+    .Osaka = 1761677592,
+    .BPO1 = 1762365720,
+    .BPO2 = 1762955544,
+    .Amsterdam = hoodi_amsterdam_time,
+});
+
 pub const glamsterdam_devnet8_schedule = Schedule.init(.{
     .Amsterdam = 1_787_212_224,
 });
@@ -448,4 +459,24 @@ test "validation" {
         const have = mainnet_filter.check(.{ .hash = tc.hash, .next = tc.next }, tc.head, tc.time);
         try std.testing.expectEqual(tc.want, have);
     }
+}
+
+test "Hoodi fork-id crosses only the rescheduled Amsterdam timestamp" {
+    const genesis: [32]u8 = .{ 0xbb, 0xe3, 0x12, 0x86, 0x8b, 0x37, 0x6a, 0x30, 0x01, 0x69, 0x2a, 0x64, 0x6d, 0xd2, 0xd7, 0xd1, 0xe4, 0x40, 0x63, 0x80, 0xdf, 0xd8, 0x6b, 0x98, 0xaa, 0x8a, 0x34, 0xd1, 0x55, 0x7c, 0x97, 0x1b };
+    const filter = IdFilter.init(genesis, &hoodi_schedule);
+    const before: Id = .{ .hash = .{ 0x23, 0xaa, 0x13, 0x51 }, .next = hoodi_amsterdam_time };
+    const after: Id = .{ .hash = .{ 0x3a, 0xe0, 0xb2, 0xe6 }, .next = 0 };
+    try std.testing.expectEqual(before, filter.currentId(100, hoodi_amsterdam_time - 1));
+    try std.testing.expectEqual(after, filter.currentId(100, hoodi_amsterdam_time));
+    try std.testing.expect(filter.check(before, 100, hoodi_amsterdam_time - 1));
+    try std.testing.expect(filter.check(after, 100, hoodi_amsterdam_time));
+    var old = hoodi_schedule;
+    old.inner[@backingInt(Fork.Amsterdam)] = 1793036568;
+    const old_filter = IdFilter.init(genesis, &old);
+    try std.testing.expect(!filter.check(old_filter.currentId(100, hoodi_amsterdam_time - 1), 100, hoodi_amsterdam_time - 1));
+    var other_genesis = genesis;
+    other_genesis[0] ^= 1;
+    const wrong_filter = IdFilter.init(other_genesis, &hoodi_schedule);
+    try std.testing.expect(!filter.check(wrong_filter.currentId(100, hoodi_amsterdam_time), 100, hoodi_amsterdam_time));
+    try std.testing.expect(!filter.check(.{ .hash = @splat(0xaa), .next = 0 }, 100, hoodi_amsterdam_time));
 }
