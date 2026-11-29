@@ -111,6 +111,64 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
+def isolated_env():
+    env = dict(os.environ)
+    for name in ("ZBUILDER_NATIVE_CONTROL_PORT", "ZBUILDER_NATIVE_CONTROL_BIND", "ZBUILDER_NATIVE_QUALIFICATION"):
+        env.pop(name, None)
+    return env
+
+
+def stop_owned(process):
+    if process is not None and process.poll() is None:
+        process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def requires_trusted_state(binary, flags, *, timeout=5):
+    # If the guard regresses, it must still be impossible to open a caller's DB,
+    # bind normal ports, or discover public peers. Stop before removing the DB.
+    with tempfile.TemporaryDirectory(prefix="hoodi-native-negative-") as directory:
+        command = [str(binary), "--network", "hoodi", "--datadir", directory,
+                   "--bootnode", LOOPBACK_ENR, "--port", "0", "--discovery-port", "0",
+                   "--http-port", "0", "--authrpc-port", "0", "--metrics-port", "0", *flags]
+        if "--shadow-state" in flags:
+            command.extend(["--shadow-state-max-db-gib", "1"])
+        process = None
+        timed_out = False
+        try:
+            process = subprocess.Popen(command, cwd=directory, env=isolated_env(),
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                stdout, _ = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                stop_owned(process)
+                stdout, _ = process.communicate(timeout=5)
+            return {"case": "requires-trusted-state", "flags": flags, "command": command,
+                    "cwd": directory, "exitCode": process.returncode, "timedOut": timed_out,
+                    "diagnosticSha256": hashlib.sha256(stdout).hexdigest(),
+                    "qualified": not timed_out and process.returncode != 0 and b"HoodiRequiresTrustedState" in stdout}
+        finally:
+            stop_owned(process)
+
+
+def gate_observed(mode, calls, text):
+    if calls.get("/eth/v1/beacon/genesis", 0) == 0:
+        return False
+    if mode == "unavailable":
+        return "ConsensusHttpError" in text
+    if calls.get("/eth/v1/config/spec", 0) == 0:
+        return False
+    expected = {"wrong_genesis": "HoodiGenesisMismatch", "wrong_fork": "HoodiForkMismatch",
+                "fulu": "PostGloasRequired", "gloas_no_peer_state": "trusted post-Gloas anchor:"}[mode]
+    return expected in text and (mode in ("wrong_genesis", "wrong_fork") or
+                                calls.get("/eth/v1/beacon/headers/finalized", 0) >= 1)
+
+
 def exercise(binary, output, mode, duration, combined=False):
     server = Beacon(mode)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -118,75 +176,78 @@ def exercise(binary, output, mode, duration, combined=False):
     samples = []
     started = time.time()
     process = None
+    directory_owner = tempfile.TemporaryDirectory(prefix="hoodi-native-fixture-")
     result = {"mode": mode, "qualified": False}
     try:
-        with tempfile.TemporaryDirectory(prefix="hoodi-native-fixture-") as directory:
-            rpc_port = port()
-            command = [str(binary), "--network", "hoodi", "--datadir", directory,
-                       "--shadow-state", "--shadow-state-max-db-gib", "1", "--shadow-beacon-url",
-                       "http://127.0.0.1:" + str(server.server_port), "--bootnode", LOOPBACK_ENR,
-                       "--port", "0", "--discovery-port", "0", "--http-port", str(rpc_port),
-                       "--authrpc-port", str(port()), "--metrics-port", str(port())]
+        directory = directory_owner.name
+        rpc_port = port()
+        command = [str(binary), "--network", "hoodi", "--datadir", directory,
+                   "--shadow-state", "--shadow-state-max-db-gib", "1", "--shadow-beacon-url",
+                   "http://127.0.0.1:" + str(server.server_port), "--bootnode", LOOPBACK_ENR,
+                   "--port", "0", "--discovery-port", "0", "--http-port", str(rpc_port),
+                   "--authrpc-port", str(port()), "--metrics-port", str(port())]
+        if combined:
+            artifacts = Path(directory) / "artifacts"
+            artifacts.mkdir()
+            command.extend(["--native-builder", "--native-builder-blobs", "--public-intake-observer",
+                            "--native-builder-fee-recipient", "0xb0000000A56Dd14d854929F6Dd86318c7a7eFeAc",
+                            "--native-builder-output-dir", str(artifacts), "--native-builder-every-slots", "4"])
+        log_path = output / (mode + ".log")
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(command, cwd=directory, stdout=log, stderr=subprocess.STDOUT, env=isolated_env())
+            url = "http://127.0.0.1:" + str(rpc_port)
+            deadline = time.monotonic() + 20
+            while True:
+                assert process.poll() is None, "node exited during startup"
+                try:
+                    assert int(rpc(url, "eth_chainId"), 16) == 560048
+                    break
+                except (OSError, ValueError):
+                    if time.monotonic() > deadline:
+                        raise AssertionError("RPC never became available")
+                    time.sleep(.05)
+            gate_deadline = time.monotonic() + 20
+            while not gate_observed(mode, server.calls, log_path.read_text()):
+                assert process.poll() is None, "node exited before exercising the gate"
+                assert time.monotonic() < gate_deadline, "identity/anchor gate was never exercised"
+                time.sleep(.05)
+            result["gateObservedAt"] = time.time()
+            result["callsAtGate"] = dict(server.calls)
+            # In Fulu this starts after the first completed refusal; the
+            # second poll is no longer measured from unrelated RPC startup.
+            end = time.monotonic() + duration
+            while time.monotonic() < end:
+                assert process.poll() is None, "node exited while waiting"
+                status = rpc(url, "zevm_getStateStatusV1")
+                assert status == {"protocolVersion": 1, "retained": []}, status
+                assert int(rpc(url, "eth_blockNumber"), 16) == 0
+                samples.append({"at": time.time(), "retained": 0, "head": 0})
+                time.sleep(.3)
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=15) == 0, "unclean shutdown"
+            text = log_path.read_text()
+            assert gate_observed(mode, server.calls, text), "lost positive gate evidence"
+            if mode in ("wrong_genesis", "wrong_fork", "unavailable"):
+                assert server.calls.get("/eth/v1/beacon/headers/finalized", 0) == 0
+            if mode == "fulu":
+                assert server.calls.get("/eth/v1/beacon/headers/finalized", 0) >= 2
+                assert "PostGloasRequired" in text
+            if mode == "gloas_no_peer_state":
+                assert "trusted post-Gloas anchor:" in text
+                assert "shadow anchored bootstrap:" not in text
+            else:
+                assert not any(k.startswith("/eth/v1/events?") for k in server.calls)
+                assert "trusted post-Gloas anchor:" not in text
             if combined:
-                artifacts = Path(directory) / "artifacts"
-                artifacts.mkdir()
-                command.extend(["--native-builder", "--native-builder-blobs", "--public-intake-observer",
-                                "--native-builder-fee-recipient", "0xb0000000A56Dd14d854929F6Dd86318c7a7eFeAc",
-                                "--native-builder-output-dir", str(artifacts), "--native-builder-every-slots", "4"])
-            log_path = output / (mode + ".log")
-            with log_path.open("wb") as log:
-                env = dict(os.environ)
-                for name in ("ZBUILDER_NATIVE_CONTROL_PORT", "ZBUILDER_NATIVE_CONTROL_BIND", "ZBUILDER_NATIVE_QUALIFICATION"):
-                    env.pop(name, None)
-                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
-                url = "http://127.0.0.1:" + str(rpc_port)
-                deadline = time.monotonic() + 20
-                while True:
-                    assert process.poll() is None, "node exited during startup"
-                    try:
-                        assert int(rpc(url, "eth_chainId"), 16) == 560048
-                        break
-                    except (OSError, ValueError):
-                        if time.monotonic() > deadline:
-                            raise AssertionError("RPC never became available")
-                        time.sleep(.05)
-                end = time.monotonic() + duration
-                while time.monotonic() < end:
-                    assert process.poll() is None, "node exited while waiting"
-                    status = rpc(url, "zevm_getStateStatusV1")
-                    assert status == {"protocolVersion": 1, "retained": []}, status
-                    assert int(rpc(url, "eth_blockNumber"), 16) == 0
-                    samples.append({"at": time.time(), "retained": 0, "head": 0})
-                    time.sleep(.3)
-                process.send_signal(signal.SIGINT)
-                assert process.wait(timeout=15) == 0, "unclean shutdown"
-                text = log_path.read_text()
-                if mode in ("wrong_genesis", "wrong_fork", "unavailable"):
-                    assert server.calls.get("/eth/v1/beacon/headers/finalized", 0) == 0
-                if mode == "fulu":
-                    assert server.calls.get("/eth/v1/beacon/headers/finalized", 0) >= 2
-                    assert "PostGloasRequired" in text
-                if mode == "gloas_no_peer_state":
-                    assert "trusted post-Gloas anchor:" in text
-                    assert "shadow anchored bootstrap:" not in text
-                else:
-                    assert not any(k.startswith("/eth/v1/events?") for k in server.calls)
-                    assert "trusted post-Gloas anchor:" not in text
-                if combined:
-                    assert not list(artifacts.iterdir()), "unexpected construction artifacts before native state admission"
-                    assert "NativeAttributesUnavailable" not in text, "unexpected live session control work"
-                result.update(qualified=True, combined=combined, command=command, exitCode=process.returncode,
-                              logSha256=hashlib.sha256(log_path.read_bytes()).hexdigest())
+                assert not list(artifacts.iterdir()), "unexpected construction artifacts before native state admission"
+                assert "NativeAttributesUnavailable" not in text, "unexpected live session control work"
+            result.update(qualified=True, combined=combined, command=command, exitCode=process.returncode,
+                          logSha256=hashlib.sha256(log_path.read_bytes()).hexdigest())
     except Exception as e:
         result["failure"] = repr(e)
     finally:
-        if process is not None and process.poll() is None:
-            process.send_signal(signal.SIGINT)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        stop_owned(process)
+        directory_owner.cleanup()
         server.stop_event.set()
         server.shutdown()
         server.server_close()
@@ -204,10 +265,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     binary = args.binary.resolve()
     records = []
-    for flags in ([], ["--shadow-state"]):
-        p = subprocess.run([str(binary), "--network", "hoodi", *flags], capture_output=True, timeout=10)
-        records.append({"case": "requires-trusted-state", "flags": flags, "exitCode": p.returncode,
-                        "qualified": p.returncode != 0 and b"HoodiRequiresTrustedState" in p.stderr})
+    for flags in ([], ["--shadow-state"], ["--shadow-beacon-url", "http://127.0.0.1:1"]):
+        records.append(requires_trusted_state(binary, flags))
     for mode, duration in (("wrong_genesis", 1), ("wrong_fork", 1), ("unavailable", 1),
                            ("fulu", 13), ("gloas_no_peer_state", 2)):
         records.append(exercise(binary, args.output, mode, duration, combined=args.combined))
