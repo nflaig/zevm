@@ -29,6 +29,12 @@ const batch_storage_code_req_size = 256;
 const min_split_range = std.math.maxInt(u256) / (1 << 16);
 const progress_log_interval: std.Io.Duration = .fromSeconds(8);
 const arena_retain_limit = (32 << 20) - 64;
+// State mutation is not a network frame. A valid BAL can need more than the
+// slab allocator's 32 MiB single-allocation ceiling while resolving trie nodes.
+// Keep one explicit, non-retained workspace per serially applied block, including
+// collector arrays and undo preimages. The existing account/slot/history limits
+// remain independent admission bounds. Pages are committed only as touched.
+const max_bal_scratch_bytes = 512 << 20;
 const max_snap_flush_queue_bytes = 2048 << 20;
 const max_snap_flush_seconds = 0.5;
 const expected_code_count = 20_000_000;
@@ -2642,14 +2648,33 @@ pub const Downloader = struct {
     }
 
     fn applyBal(self: *Self, bal: types.BlockAccessLists) !void {
+        // Use the page allocator's raw mapping API: alloc/free poison the whole
+        // slice in Safe/Debug, unnecessarily faulting in all 512 MiB per block.
+        // Individual typed scratch allocations still use the checked allocator.
+        const mapping = std.heap.page_allocator.rawAlloc(max_bal_scratch_bytes, .of(u8), @returnAddress()) orelse {
+            log.err("state heal scratch mapping failed: block {} bytes={}", .{ self.state_heal.?.next_pivot.number, max_bal_scratch_bytes });
+            return error.OutOfMemory;
+        };
+        const bytes = mapping[0..max_bal_scratch_bytes];
+        defer std.heap.page_allocator.rawFree(bytes, .of(u8), @returnAddress());
+        var scratch = std.heap.FixedBufferAllocator.init(bytes);
+        self.applyBalWithScratch(bal, scratch.allocator()) catch |err| {
+            // Snapshot publication can fail after commit. This describes the
+            // failed operation, not a claim that the checkpoint was rolled back.
+            log.err("state heal application returned error: block {} error={s} scratch_used={} scratch_limit={}", .{
+                self.state_heal.?.next_pivot.number, @errorName(err), scratch.end_index, bytes.len,
+            });
+            return err;
+        };
+    }
+
+    // Scratch lives through trie persistence, undo capture and checkpoint commit.
+    // MDBX and retained snapshots must never borrow these temporary bytes.
+    fn applyBalWithScratch(self: *Self, bal: types.BlockAccessLists, allocator: std.mem.Allocator) !void {
         const txn_start = std.Io.Timestamp.now(self.io, .awake);
         var owned: kv.OwnedTransaction = .{ .txn = try self.eth_db.kv_store.transaction_rw() };
         defer owned.deinit();
         const txn = owned.txn;
-
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const allocator = scratch.allocator();
 
         const parent = try self.bc.readHeader(self.state_heal.?.next_pivot.number - 1) orelse unreachable;
         const publish_shadow = self.shadow_snapshots != null and self.state.?.phase == .catchup;
@@ -2727,6 +2752,7 @@ pub const Downloader = struct {
         );
 
         try self.commitTxn(&owned, "bal", txn_start);
+        // Retained headers outlive the per-block scratch mapping.
         if (publish_shadow) try self.shadow_snapshots.?.publish(self.allocator);
     }
 
@@ -5145,6 +5171,135 @@ test "near-head BAL retry stale alias cannot attach to a newer request for the s
         try f.finishValidation();
         try f.expectChildState(old);
     }
+}
+
+fn checkBalScratchFailure(backing: std.mem.Allocator) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDir(std.testing.io, "db", .default_dir);
+    var path: [1024]u8 = undefined;
+    const length = try dir.dir.realPathFile(std.testing.io, "db", &path);
+    var f: BalRetryTestFixture = undefined;
+    try f.initWithSelection(a, path[0..length], true, false);
+    defer f.deinit();
+    var balances = [_]types.BalanceChange{ .{ .index = 1, .balance = 20 }, .{ .index = 1, .balance = 30 } };
+    var bal = [_]types.AccountChanges{
+        .{ .addr = 1, .storage_changes = &.{}, .storage_reads = &.{}, .balance_changes = balances[0..1], .nonce_changes = &.{}, .code_changes = &.{} },
+        .{ .addr = 2, .storage_changes = &.{}, .storage_reads = &.{}, .balance_changes = balances[1..2], .nonce_changes = &.{}, .code_changes = &.{} },
+    };
+    var accounts = [_]types.Account{ types.EmptyAccount, types.EmptyAccount };
+    accounts[0].balance = 20;
+    accounts[1].balance = 30;
+    var expected = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    try expected.updateUnsorted(&.{ types.keccakOfU160(1), types.keccakOfU160(2) }, &.{ accounts[0], accounts[1] });
+    f.child.state_root = try expected.rootHash();
+    f.downloader.consensus_update.?.head.hash = f.child.hash();
+    try f.downloader.selectConsensusTarget(f.child);
+    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .real) };
+    var scratch = std.heap.ArenaAllocator.init(backing);
+    defer scratch.deinit();
+    f.downloader.applyBalWithScratch(&bal, scratch.allocator()) catch |err| {
+        const txn = try f.store.transaction_ro();
+        defer txn.abort() catch unreachable;
+        try std.testing.expectEqual(f.parent.hash(), (try snapshots_db.readCheckpoint(&f.store, txn, a)).?.hash());
+        try std.testing.expectEqual(null, try f.db.readAccount(txn, types.keccakOfU160(1)));
+        try std.testing.expectEqual(null, try f.db.readAccount(txn, types.keccakOfU160(2)));
+        try std.testing.expectEqual(null, try f.store.table(txn, .state_undo).get(&f.child.hash()));
+        try std.testing.expectEqual(f.parent.hash(), f.snapshots.status().headers[0].hash());
+        return err;
+    };
+    const lease = try f.snapshots.acquire(f.child.hash(), f.child.state_root);
+    defer lease.deinit();
+    try std.testing.expectEqual(accounts[0], (try f.db.readAccount(lease.txn, types.keccakOfU160(1))).?);
+    try std.testing.expectEqual(accounts[1], (try f.db.readAccount(lease.txn, types.keccakOfU160(2))).?);
+}
+
+test "BAL scratch allocation failures abort all account undo and checkpoint writes" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkBalScratchFailure, .{});
+}
+
+test "BAL scratch crosses the network slab ceiling and preserves checkpoint leases and undo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDir(std.testing.io, "db", .default_dir);
+    var path: [1024]u8 = undefined;
+    const length = try dir.dir.realPathFile(std.testing.io, "db", &path);
+    var f: BalRetryTestFixture = undefined;
+    try f.initWithSelection(a, path[0..length], true, false);
+    defer f.deinit();
+
+    // The collector alone crosses 32 MiB. The production failure used 6,882
+    // changes in an existing trie and crossed the ceiling during arena growth.
+    const count = 16384;
+    const slots = try a.alloc(types.SlotChanges, count);
+    const changes = try a.alloc(types.StorageChange, count);
+    const hashes = try a.alloc([32]u8, count);
+    const values = try a.alloc(u256, count);
+    for (slots, changes, hashes, values, 0..) |*slot, *change, *hash, *value, i| {
+        change.* = .{ .index = 1, .value = i + 1 };
+        slot.* = .{ .key = i, .changes = changes[i..][0..1] };
+        hash.* = types.keccakOfU256(i);
+        value.* = i + 1;
+    }
+    types.sortPairsByHash(u256, hashes, values);
+    var expected_storage = @import("../trie/storage_trie.zig").StorageTrie.init(a);
+    try expected_storage.update(hashes, values);
+    var account = types.EmptyAccount;
+    account.balance = 20;
+    account.storage_hash = try expected_storage.rootHash();
+    var expected_accounts = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    try expected_accounts.updateUnsorted(&.{types.keccakOfU160(1)}, &.{account});
+    var balances = [_]types.BalanceChange{.{ .index = 1, .balance = 20 }};
+    var bal = [_]types.AccountChanges{.{ .addr = 1, .storage_changes = slots, .storage_reads = &.{}, .balance_changes = &balances, .nonce_changes = &.{}, .code_changes = &.{} }};
+    var encoded = std.array_list.Managed(u8).init(a);
+    try rlp.serialize(types.BlockAccessLists, a, &bal, &encoded);
+    f.child.state_root = try expected_accounts.rootHash();
+    std.crypto.hash.sha3.Keccak256.hash(encoded.items, &f.child.block_access_list_hash.?, .{});
+    f.downloader.consensus_update.?.head.hash = f.child.hash();
+    try f.downloader.selectConsensusTarget(f.child);
+    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .real) };
+    const parent_lease = try f.snapshots.acquire(f.parent.hash(), f.parent.state_root);
+    defer parent_lease.deinit();
+
+    var slabs = @import("../devp2p/allocator.zig").SlabAllocator.init(a);
+    var old_scratch = std.heap.ArenaAllocator.init(slabs.allocator());
+    defer old_scratch.deinit();
+    try std.testing.expectError(error.OutOfMemory, f.downloader.applyBalWithScratch(&bal, old_scratch.allocator()));
+    {
+        const txn = try f.store.transaction_ro();
+        defer txn.abort() catch unreachable;
+        try std.testing.expectEqual(f.parent.hash(), (try snapshots_db.readCheckpoint(&f.store, txn, a)).?.hash());
+        try std.testing.expectEqual(null, try f.db.readAccount(txn, types.keccakOfU160(1)));
+    }
+    f.downloader.allocator = slabs.allocator();
+    try f.downloader.applyBal(&bal);
+    const child_lease = try f.snapshots.acquire(f.child.hash(), f.child.state_root);
+    defer child_lease.deinit();
+    try std.testing.expectEqual(null, try f.db.readAccount(parent_lease.txn, types.keccakOfU160(1)));
+    try std.testing.expectEqual(account, (try f.db.readAccount(child_lease.txn, types.keccakOfU160(1))).?);
+    var storage = try f.db.openStorageTrie(a, child_lease.txn, types.keccakOfU160(1), account.storage_hash);
+    defer f.db.closeStorageTrie(&storage);
+    for ([_]usize{ 0, count / 2, count - 1 }) |i| {
+        const raw = (try storage.inner.getAuthenticated(types.keccakOfU256(i))).?;
+        var value: u256 = undefined;
+        try std.testing.expectEqual(raw.len, try rlp.deserialize(u256, a, raw, &value));
+        try std.testing.expectEqual(@as(u256, i + 1), value);
+    }
+
+    var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
+    defer owned.deinit();
+    const rewound = try undo.rewind(&f.db, owned.txn, a, f.parent.hash());
+    try std.testing.expectEqual(f.parent.hash(), rewound.hash());
+    try std.testing.expectEqual(null, try f.db.readAccount(owned.txn, types.keccakOfU160(1)));
+    try owned.commit();
+    // The already issued child lease still sees its original committed state.
+    try std.testing.expectEqual(account, (try f.db.readAccount(child_lease.txn, types.keccakOfU160(1))).?);
 }
 
 test "near-head BAL retry production heal and timeout driver dispatch a bounded hedge" {
