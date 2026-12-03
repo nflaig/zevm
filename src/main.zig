@@ -52,12 +52,12 @@ pub const std_options: std.Options = .{
     .logFn = @import("log.zig").timestamped,
 };
 
-const Network = enum { glamsterdam_devnet8, mainnet, sepolia };
+const Network = enum { glamsterdam_devnet8, mainnet, sepolia, hoodi };
 const shadow_limits = @import("shadow_limits.zig");
 
 const params = clap.parseParamsComptime(
     \\-h, --help                Display this help and exit.
-    \\-n, --network <network>   Network to join: glamsterdam_devnet8, mainnet, sepolia (default: glamsterdam_devnet8).
+    \\-n, --network <network>   Network to join: glamsterdam_devnet8, mainnet, sepolia, hoodi (default: glamsterdam_devnet8).
     \\-d, --datadir <str>       Data directory (default: datadir).
     \\    --port <u16>          RLPx TCP listening port (default: 30303).
     \\    --discovery-port <u16> discv5 UDP listening port (default: 33034).
@@ -123,6 +123,9 @@ const Options = struct {
         }
 
         const network = res.args.network orelse .glamsterdam_devnet8;
+        // Hoodi admission is builder-state synchronization, not a pre-Gloas EL.
+        if (network == .hoodi and (res.args.@"shadow-state" == 0 or res.args.@"shadow-beacon-url" == null))
+            return error.HoodiRequiresTrustedState;
         const http_addr = res.args.@"http-addr" orelse "127.0.0.1";
         const http_port = res.args.@"http-port" orelse 8545;
         const authrpc_addr = res.args.@"authrpc-addr" orelse "127.0.0.1";
@@ -161,11 +164,13 @@ const Options = struct {
                 .glamsterdam_devnet8 => blockchain.glamsterdam_devnet8_config,
                 .mainnet => blockchain.mainnet_config,
                 .sepolia => blockchain.sepolia_config,
+                .hoodi => blockchain.hoodi_config,
             },
             .bootnodes = if (res.args.bootnode.len > 0) res.args.bootnode else switch (network) {
                 .glamsterdam_devnet8 => &bootnodes.glamsterdam_devnet8,
                 .mainnet => &bootnodes.mainnet,
                 .sepolia => &bootnodes.sepolia,
+                .hoodi => &bootnodes.hoodi,
             },
             .datadir = res.args.datadir orelse "datadir",
             .port = res.args.port orelse 30303,
@@ -346,6 +351,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     else
         null;
     defer if (tracker) |*t| t.deinit();
+    if (tracker) |*t| t.require_hoodi_identity = opts.config.chain_id == 560048;
     if (comptime Builder != void) {
         if (builder) |value| tracker.?.attributes_sink = value.attributesSink();
     }

@@ -193,6 +193,42 @@ pub fn eventHint(a: std.mem.Allocator, kind: EventKind, json: []const u8) !?Targ
     }
 }
 
+// Hoodi's pinned beacon identity is checked before its first anchor admission.
+// These public constants match eth-clients/hoodi@615af5e5c734f1515f1ee1b9f935220bb2601b50.
+fn verifyHoodiIdentity(a: std.mem.Allocator, genesis_json: []const u8, spec_json: []const u8) !void {
+    const Genesis = struct { data: struct {
+        genesis_time: []const u8,
+        genesis_validators_root: HexHash,
+        genesis_fork_version: @import("../rpc/hex.zig").Data(4),
+    } };
+    const Spec = struct { data: struct {
+        DEPOSIT_CHAIN_ID: []const u8,
+        GLOAS_FORK_EPOCH: []const u8,
+        GLOAS_FORK_VERSION: @import("../rpc/hex.zig").Data(4),
+        SLOTS_PER_EPOCH: []const u8,
+        SECONDS_PER_SLOT: []const u8,
+        SLOT_DURATION_MS: ?[]const u8 = null,
+    } };
+    const genesis = try std.json.parseFromSlice(Genesis, a, genesis_json, .{ .ignore_unknown_fields = true });
+    defer genesis.deinit();
+    const spec = try std.json.parseFromSlice(Spec, a, spec_json, .{ .ignore_unknown_fields = true });
+    defer spec.deinit();
+    const g = genesis.value.data;
+    const c = spec.value.data;
+    const expected_root: [32]u8 = .{ 0x21, 0x2f, 0x13, 0xfc, 0x4d, 0xf0, 0x78, 0xb6, 0xcb, 0x7d, 0xb2, 0x28, 0xf1, 0xc8, 0x30, 0x75, 0x66, 0xdc, 0xec, 0xf9, 0x00, 0x86, 0x74, 0x01, 0xa9, 0x20, 0x23, 0xd7, 0xba, 0x99, 0xcb, 0x5f };
+    if ((std.fmt.parseInt(u64, g.genesis_time, 10) catch return error.HoodiGenesisMismatch) != 1742213400 or
+        !std.meta.eql(g.genesis_validators_root.bytes, expected_root) or
+        !std.meta.eql(g.genesis_fork_version.bytes, [4]u8{ 0x10, 0, 9, 0x10 })) return error.HoodiGenesisMismatch;
+    if ((std.fmt.parseInt(u64, c.DEPOSIT_CHAIN_ID, 10) catch return error.HoodiForkMismatch) != 560048 or
+        (std.fmt.parseInt(u64, c.GLOAS_FORK_EPOCH, 10) catch return error.HoodiForkMismatch) != 143616 or
+        (std.fmt.parseInt(u64, c.SLOTS_PER_EPOCH, 10) catch return error.HoodiForkMismatch) != 32 or
+        (std.fmt.parseInt(u64, c.SECONDS_PER_SLOT, 10) catch return error.HoodiForkMismatch) != 12 or
+        !std.meta.eql(c.GLOAS_FORK_VERSION.bytes, [4]u8{ 0x80, 0, 9, 0x10 })) return error.HoodiForkMismatch;
+    if (c.SLOT_DURATION_MS) |ms| {
+        if ((std.fmt.parseInt(u64, ms, 10) catch return error.HoodiForkMismatch) != 12000) return error.HoodiForkMismatch;
+    }
+}
+
 pub const Tracker = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -204,6 +240,8 @@ pub const Tracker = struct {
     published_anchor: ?Anchor = null,
     publish_mutex: std.Io.Mutex = .init,
     attributes_sink: ?AttributesSink = null,
+    require_hoodi_identity: bool = false,
+    hoodi_identity_admitted: bool = false,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, url: []const u8, updates: *std.Io.Queue(Update)) !Tracker {
         const uri = try std.Uri.parse(url);
@@ -269,12 +307,19 @@ pub const Tracker = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        // Repeat this bounded check while waiting through Fulu. No cached
+        // successful identity check can outlive a still-unadmitted fork wait.
+        if (self.require_hoodi_identity and !self.hoodi_identity_admitted) {
+            try verifyHoodiIdentity(a, try self.timedGet(a, "/eth/v1/beacon/genesis"), try self.timedGet(a, "/eth/v1/config/spec"));
+        }
         const checkpoint = try finalizedHeader(a, try self.timedGet(a, "/eth/v1/beacon/headers/finalized"));
         const path = try std.fmt.allocPrint(a, "/eth/v2/beacon/blocks/0x{s}", .{std.fmt.bytesToHex(checkpoint.root, .lower)});
         const anchor = try finalizedParent(a, try self.timedGet(a, path), checkpoint.root, checkpoint.slot);
         // Network I/O does not hold the event publication lock. A delayed
         // refresh cannot overwrite a newer finalized anchor or race publication.
-        if (try self.installAnchor(anchor))
+        const changed = try self.installAnchor(anchor);
+        if (self.require_hoodi_identity) self.hoodi_identity_admitted = true;
+        if (changed)
             log.info("trusted post-Gloas anchor: slot {} beacon {x} execution {x}", .{ anchor.slot, anchor.beacon_root, anchor.execution_hash });
     }
 
@@ -441,11 +486,21 @@ pub const Tracker = struct {
     }
 
     pub fn run(self: *Tracker) !void {
+        var hoodi_wait_notice: ?std.Io.Timestamp = null;
         while (self.anchor == null) {
             self.refreshAnchor() catch |e| {
                 if (e == error.Canceled) return e;
-                log.warn("waiting for a verified consensus anchor: {t}", .{e});
-                try std.Io.sleep(self.io, .fromSeconds(1), .awake);
+                if (self.require_hoodi_identity) {
+                    const now = std.Io.Timestamp.now(self.io, .awake);
+                    if (hoodi_wait_notice == null or hoodi_wait_notice.?.durationTo(now).toSeconds() >= 300) {
+                        log.info("Hoodi waiting for matching CL identity and a verified post-Gloas anchor: {t}", .{e});
+                        hoodi_wait_notice = now;
+                    }
+                    try std.Io.sleep(self.io, .fromSeconds(12), .awake);
+                } else {
+                    log.warn("waiting for a verified consensus anchor: {t}", .{e});
+                    try std.Io.sleep(self.io, .fromSeconds(1), .awake);
+                }
             };
         }
         const Event = union(enum) { stream: anyerror!void, reconcile: anyerror!void };
@@ -1016,4 +1071,41 @@ test "verified FULL on selected root warms despite optimistic EMPTY without acce
     const pending = try testForkChoice(a, "pending");
     defer a.free(pending);
     try std.testing.expectError(error.UnavailableExecutionHead, targetHead(a, pending, null));
+}
+
+const hoodi_test_genesis =
+    \\{"data":{"genesis_time":"1742213400","genesis_validators_root":"0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f","genesis_fork_version":"0x10000910"}}
+;
+const hoodi_test_spec =
+    \\{"data":{"DEPOSIT_CHAIN_ID":"560048","GLOAS_FORK_EPOCH":"143616","GLOAS_FORK_VERSION":"0x80000910","SLOTS_PER_EPOCH":"32","SECONDS_PER_SLOT":"12","SLOT_DURATION_MS":"12000"}}
+;
+
+test "Hoodi CL identity requires official genesis and the exact rescheduled fork" {
+    const a = std.testing.allocator;
+    try verifyHoodiIdentity(a, hoodi_test_genesis, hoodi_test_spec);
+    for ([_][2][]const u8{
+        .{ "1742213400", "1655733600" },
+        .{ "212f13fc", "112f13fc" },
+        .{ "0x10000910", "0x00000910" },
+    }) |replacement| {
+        const bad = try std.mem.replaceOwned(u8, a, hoodi_test_genesis, replacement[0], replacement[1]);
+        defer a.free(bad);
+        try std.testing.expectError(error.HoodiGenesisMismatch, verifyHoodiIdentity(a, bad, hoodi_test_spec));
+    }
+    for ([_][2][]const u8{
+        .{ "560048", "11155111" },
+        .{ "143616", "132352" },
+        .{ "143616", "18446744073709551615" },
+        .{ "0x80000910", "0x80000000" },
+        .{ "\"32\"", "\"64\"" },
+        .{ "\"12\"", "\"6\"" },
+        .{ "\"12000\"", "\"6000\"" },
+    }) |replacement| {
+        const bad = try std.mem.replaceOwned(u8, a, hoodi_test_spec, replacement[0], replacement[1]);
+        defer a.free(bad);
+        try std.testing.expectError(error.HoodiForkMismatch, verifyHoodiIdentity(a, hoodi_test_genesis, bad));
+    }
+    if (verifyHoodiIdentity(a, "{}", hoodi_test_spec)) |_| return error.MissingIdentityAccepted else |_| {}
+    if (verifyHoodiIdentity(a, hoodi_test_genesis, "{}")) |_| return error.MissingSpecAccepted else |_| {}
+    try std.testing.expectEqual(@as(u64, 1797361944), 1742213400 + 143616 * 32 * 12);
 }
