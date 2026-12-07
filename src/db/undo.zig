@@ -24,13 +24,15 @@ pub const Record = struct { parent: types.BlockHeader, accounts: []Account };
 pub fn capture(eth: *Eth, txn: kv.Transaction, allocator: std.mem.Allocator, parent: types.BlockHeader, changes: types.HashedBlockAccessLists) !Record {
     const checkpoint = try snapshot.readCheckpoint(eth.kv_store, txn, allocator) orelse return error.StateNotReady;
     if (!std.meta.eql(checkpoint.hash(), parent.hash())) return error.StateCheckpointBranchMismatch;
-    if (changes.changes.len > max_accounts) return error.StateHistoryLimit;
     var result: std.ArrayList(Account) = .empty;
     const cursor = try eth.kv_store.table(txn, .storage).cursor();
     defer cursor.deinit();
     var slot_count: usize = 0;
     for (changes.changes, changes.account_hashes, changes.slot_hashes) |change, key, keys| {
         if (change.readOnly()) continue;
+        // The journal contains only modified accounts. A BAL may also contain
+        // many read-only accesses, which need no preimage for rollback.
+        if (result.items.len == max_accounts) return error.StateHistoryLimit;
         if (keys.len > max_slots - slot_count) return error.StateHistoryLimit;
         slot_count += keys.len;
         const old = try eth.readAccount(txn, key);
