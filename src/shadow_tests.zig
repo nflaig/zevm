@@ -1325,3 +1325,76 @@ test "shadow undo workspace works with the live downloader slab allocator" {
     try std.testing.expectEqual(base.hash(), restored.hash());
     try txn.commit();
 }
+
+test "shadow undo ignores a large read-only BAL cohort and still restores the parent" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = try f.write(1, 42, true);
+    // Plataberget block 729183 accessed 32,074 accounts. Read-only entries
+    // have no preimage to restore and must not consume the undo record bound.
+    const changes = try alloc.alloc(types.AccountChanges, 32074);
+    for (changes, 0..) |*change, i| change.* = .{
+        .addr = @intCast(i),
+        .storage_changes = &.{},
+        .storage_reads = &.{},
+        .balance_changes = &.{},
+        .nonce_changes = &.{},
+        .code_changes = &.{},
+    };
+    var values = [_]types.StorageChange{.{ .index = 1, .value = 84 }};
+    var storage = [_]types.SlotChanges{.{ .key = 0, .changes = &values }};
+    var balances = [_]types.BalanceChange{.{ .index = 1, .balance = 84 }};
+    var nonces = [_]types.NonceChange{.{ .index = 1, .nonce = 2 }};
+    changes[changes.len - 1] = .{
+        .addr = std.mem.readInt(u160, &queries[0].address.bytes, .big),
+        .storage_changes = &storage,
+        .storage_reads = &.{},
+        .balance_changes = &balances,
+        .nonce_changes = &nonces,
+        .code_changes = &.{},
+    };
+    var eth = Eth.init(&f.store);
+    const record = capture: {
+        const txn = try f.store.transaction_ro();
+        defer txn.abort() catch unreachable;
+        break :capture try undo.capture(&eth, txn, alloc, base, try types.HashedBlockAccessLists.init(alloc, changes));
+    };
+    try std.testing.expectEqual(1, record.accounts.len);
+    try std.testing.expectEqual(1, record.accounts[0].slots.len);
+    try std.testing.expectEqual(@as(u256, 42), record.accounts[0].value.balance);
+    _ = try f.transition(2, 84, true, base, record);
+    const txn = try f.store.transaction_rw();
+    errdefer txn.abort() catch unreachable;
+    const restored = try undo.rewind(&eth, txn, alloc, base.hash());
+    try std.testing.expectEqual(base.hash(), restored.hash());
+    try txn.commit();
+}
+
+test "shadow undo still rejects too many modified accounts without changing state" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = try f.write(1, 42, true);
+    var balances = [_]types.BalanceChange{.{ .index = 1, .balance = 84 }};
+    const changes = try alloc.alloc(types.AccountChanges, 16385);
+    for (changes, 0..) |*change, i| change.* = .{
+        .addr = @intCast(i),
+        .storage_changes = &.{},
+        .storage_reads = &.{},
+        .balance_changes = &balances,
+        .nonce_changes = &.{},
+        .code_changes = &.{},
+    };
+    var eth = Eth.init(&f.store);
+    const txn = try f.store.transaction_ro();
+    defer txn.abort() catch unreachable;
+    try std.testing.expectError(error.StateHistoryLimit, undo.capture(&eth, txn, alloc, base, try types.HashedBlockAccessLists.init(alloc, changes)));
+    try std.testing.expectEqual(base.hash(), (try snapshots.readCheckpoint(&f.store, txn, alloc)).?.hash());
+    const key = types.keccakOfU160(std.mem.readInt(u160, &queries[0].address.bytes, .big));
+    try std.testing.expectEqual(@as(u256, 42), (try eth.readAccount(txn, key)).?.balance);
+}
