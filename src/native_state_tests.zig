@@ -666,13 +666,25 @@ test "native cache entry and byte limits preserve uncached fallbacks" {
     var limited = try reader.acquire(parent(header));
     defer limited.deinit();
     try std.testing.expectError(error.InvalidNativeNodeCacheLimit, limited.enableNodeCache(a, .{ .max_entries = 0 }));
-    try std.testing.expectError(error.InvalidNativeNodeCacheLimit, limited.enableNodeCache(a, .{ .max_entries = 32769 }));
+    try std.testing.expectError(error.InvalidNativeNodeCacheLimit, limited.enableNodeCache(a, .{ .max_entries = 49153 }));
     try std.testing.expectError(error.InvalidNativeNodeCacheLimit, limited.enableNodeCache(a, .{ .max_bytes = (16 << 20) + 1 }));
     try limited.enableNodeCache(a, .{ .max_entries = 2, .max_bytes = 0 });
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const alloc = arena.allocator();
     const queries = try nodeQueries(alloc, &control, address);
+    // Both sizes must stay within the same metadata allocation class even
+    // when the increased maximum is explicitly requested.
+    for ([_]u32{ 32768, 49152 }) |entries| {
+        var full = try reader.acquire(parent(header));
+        defer full.deinit();
+        try full.enableNodeCache(a, .{ .max_entries = entries });
+        try std.testing.expectEqual(@as(usize, 65536), full.nodeCacheStats().metadata_capacity_entries);
+        for (0..2) |_| for (queries) |q| {
+            try std.testing.expectEqualSlices(u8, try control.readNode(alloc, q.owner, q.path, q.expected_hash), try full.readNode(alloc, q.owner, q.path, q.expected_hash));
+        };
+        try std.testing.expect(full.nodeCacheStats().hits > 0);
+    }
     for (0..2) |_| for (queries) |q| {
         try std.testing.expectEqualSlices(u8, try control.readNode(alloc, q.owner, q.path, q.expected_hash), try limited.readNode(alloc, q.owner, q.path, q.expected_hash));
     };

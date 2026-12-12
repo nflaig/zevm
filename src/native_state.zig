@@ -35,6 +35,9 @@ pub const Stamp = struct { block_hash: Hash, state_root: Hash, block_number: u64
 pub const NodeQuery = struct { owner: ?u160 = null, path: []const u8, expected_hash: Hash };
 
 pub const NodeCacheOptions = struct {
+    /// With Zig 0.17 this still reserves the same 65,536 buckets as 32K.
+    pub const entry_limit = 48 * 1024;
+
     max_entries: u32 = 4096,
     /// RLP bytes only; metadata is separately bounded by max_entries. Zero
     /// retains path authorizations without caching preimages for qualification.
@@ -78,7 +81,7 @@ const NodeCache = struct {
     stats: NodeCacheStats = .{ .enabled = true },
 
     fn init(a: A, options: NodeCacheOptions) !*NodeCache {
-        if (options.max_entries == 0 or options.max_entries > 32768 or options.max_bytes > 16 << 20)
+        if (options.max_entries == 0 or options.max_entries > NodeCacheOptions.entry_limit or options.max_bytes > 16 << 20)
             return error.InvalidNativeNodeCacheLimit;
         const self = try a.create(NodeCache);
         errdefer a.destroy(self);
