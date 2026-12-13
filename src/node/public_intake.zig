@@ -30,6 +30,9 @@ pub const max_pending_blobs = 128;
 pub const max_pending_blobs_per_peer = 32;
 const verification_timeout_ms = 10000;
 const blob_retry_ms = 250;
+// One paced second chance for an ordinary response dropped *locally*.
+// The original pending TTL, peer epoch and all wire/crypto quotas still apply.
+const sink_retry_ms = 50;
 const max_seen = 8192;
 const request_timeout_ms = 1500;
 const pending_lifetime_ms = 10000;
@@ -113,7 +116,7 @@ pub const Request = struct {
     deadline_ms: i64,
     blob: bool = false,
 };
-const Advertisement = struct { peer: Peer, kind: u8, size: u32 };
+const Advertisement = struct { peer: Peer, kind: u8, size: u32, available_ms: i64 = std.math.minInt(i64) };
 const Pending = struct {
     owner_index: usize,
     first_seen_ms: i64,
@@ -125,6 +128,8 @@ const Pending = struct {
     verifying: bool = false,
     retry_after_ms: i64 = 0,
     retry_advertisement: ?Advertisement = null,
+    sink_retry_used: bool = false,
+    sink_retry_in_flight: bool = false,
 };
 const Verification = struct { hash: Hash, deadline_ms: i64 };
 pub const Stats = struct {
@@ -137,6 +142,9 @@ pub const Stats = struct {
     accepted: u64 = 0,
     decoded: u64 = 0,
     sink_full: u64 = 0,
+    sink_retry_scheduled: u64 = 0,
+    sink_retry_requested: u64 = 0,
+    sink_retry_accepted: u64 = 0,
     expired_requests: u64 = 0,
     frame_rate_drops: u64 = 0,
     frame_refused_requests: u64 = 0,
@@ -297,6 +305,7 @@ pub const Intake = struct {
                 if (entry.requested != null or entry.verifying or now >= entry.expires_ms or now < entry.retry_after_ms) continue;
                 for (entry.peers) |optional_peer| {
                     const advertisement = optional_peer orelse continue;
+                    if (now < advertisement.available_ms) continue;
                     if ((advertisement.kind == 3) != blob) continue;
                     const peer = advertisement.peer;
                     if (now < self.peer_work[peer.index].retry_after_ms) {
@@ -310,11 +319,14 @@ pub const Intake = struct {
                     for (self.pending.keys(), self.pending.values()) |tx_hash, *candidate| {
                         if (candidate.requested != null or candidate.verifying or now >= candidate.expires_ms or now < candidate.retry_after_ms) continue;
                         const item = getAdvertisement(candidate, peer) orelse continue;
+                        if (now < item.available_ms) continue;
                         if ((item.kind == 3) != blob) continue;
                         if (request.count == (if (blob) @as(usize, 1) else max_request_hashes) or bytes + item.size > max_message_bytes) break;
                         request.hashes[request.count] = tx_hash;
                         request.announced[request.count] = .{ .kind = item.kind, .size = item.size, .at_ms = candidate.first_seen_ms };
                         request.count += 1;
+                        candidate.sink_retry_in_flight = item.available_ms != std.math.minInt(i64);
+                        if (candidate.sink_retry_in_flight) self.stats.sink_retry_requested +|= 1;
                         bytes += item.size;
                         candidate.requested = id;
                         removePeer(candidate, peer);
@@ -395,7 +407,7 @@ pub const Intake = struct {
             record_count += 1;
             self.stats.decoded += 1;
         }
-        for (records[0..record_count]) |record| try self.deliver(record, now);
+        for (records[0..record_count]) |record| try self.deliverRequested(record, now, request.id);
         self.peer_work[peer.index].timeouts = 0;
         self.peer_work[peer.index].retry_after_ms = 0;
     }
@@ -458,7 +470,7 @@ pub const Intake = struct {
                 if (binding) |*cursor| _ = try cursor.validate(bytes, hash(bytes));
                 try validateOrdinaryStructure(a, bytes);
             }
-            for (records) |record| try self.deliver(record, now);
+            for (records) |record| try self.deliverRequested(record, now, if (suffix.response) |cursor| cursor.request.id else null);
         }
         // The driver treats this as local refusal: no peer fault, no outgoing
         // drain, and response's defer releases the remaining reservation.
@@ -608,6 +620,10 @@ pub const Intake = struct {
     }
 
     fn deliver(self: *Intake, record: Record, now: i64) !void {
+        return self.deliverRequested(record, now, null);
+    }
+
+    fn deliverRequested(self: *Intake, record: Record, now: i64, request_id: ?u64) !void {
         if (self.known(record.hash, now)) {
             self.stats.duplicate += 1;
             return;
@@ -617,11 +633,37 @@ pub const Intake = struct {
         try self.seen.ensureUnusedCapacity(self.allocator, 1);
         if (!self.sink.accept(self.sink.context, record)) {
             self.stats.sink_full += 1;
+            // Only a validated, request-bound reply is an advertisement. A
+            // broadcast must never become permission to fetch from its sender.
+            // Keep just the metadata when no other source can be used by
+            // the retry time. A peer in timeout backoff may sit out the
+            // entire remaining lifetime of this transaction. release()
+            // removes the responder first, then restores this paced advert.
+            const id = request_id orelse return;
+            const entry = self.pending.getPtr(record.hash) orelse return;
+            const due = now +| sink_retry_ms;
+            if (entry.requested != id or entry.sink_retry_used or entry.blob or due >= entry.expires_ms) return;
+            // Both slots can fill with new announcements during the request.
+            // Never displace those peers or count an unschedulable retry.
+            var space = false;
+            for (entry.peers) |optional| {
+                if (optional == null or samePeer(optional.?.peer, record.peer)) {
+                    space = true;
+                } else if (self.peer_work[optional.?.peer.index].retry_after_ms <= due) return;
+            }
+            if (!space) return;
+            entry.sink_retry_used = true;
+            entry.retry_advertisement = .{ .peer = record.peer, .kind = transactionKind(record.bytes), .size = @intCast(record.bytes.len), .available_ms = due };
+            self.stats.sink_retry_scheduled +|= 1;
             return;
         }
         if (self.seen.count() == max_seen) self.seen.swapRemoveAt(0);
         self.seen.putAssumeCapacity(record.hash, now +| seen_lifetime_ms);
-        _ = self.pending.swapRemove(record.hash);
+        if (self.pending.fetchSwapRemove(record.hash)) |prior| {
+            if (request_id != null and prior.value.sink_retry_in_flight and prior.value.requested == request_id) {
+                self.stats.sink_retry_accepted +|= 1;
+            }
+        }
         self.stats.accepted += 1;
     }
 
@@ -663,6 +705,7 @@ pub const Intake = struct {
             if (self.pending.getPtr(tx_hash)) |entry| {
                 if (entry.requested == request.id) {
                     entry.requested = null;
+                    entry.sink_retry_in_flight = false;
                     // Re-announcements during a stalled request must not put
                     // that same peer ahead of the retained alternative again.
                     removePeer(entry, request.peer);
@@ -909,6 +952,134 @@ test "public intake primitive handoff owns bytes and preserves backpressure sema
     try std.testing.expectEqual(1, intake.stats.accepted);
 }
 
+test "public intake retries a locally refused sole-source response exactly once" {
+    for ([_]bool{ false, true }) |stays_full| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bytes = try fixture(a);
+        var recorder: Recorder = .{ .full = true };
+        var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 1, .sink = recorder.sink() };
+        defer intake.deinit();
+        try intake.announce(a, peer_a, try announceOne(a, bytes, 0), 10);
+        try std.testing.expectEqual(peer_a, intake.nextRequest(1, 10).?.peer);
+        try intake.announce(a, peer_a, try announceOne(a, bytes, 0), 15);
+        try intake.response(a, peer_a, try responseOne(a, 1, bytes), .{ .mono_ms = 20 });
+        try intake.announce(a, peer_a, try announceOne(a, bytes, 0), 21);
+        intake.expire(21);
+        try std.testing.expectEqual(0, intake.seen.count());
+        try std.testing.expectEqual(1, intake.stats.sink_retry_scheduled);
+        try std.testing.expect(intake.nextRequest(2, 69) == null);
+        const retry = intake.nextRequest(2, 70).?;
+        try std.testing.expectEqual(peer_a, retry.peer);
+        try std.testing.expectEqual(10, retry.announced[0].at_ms);
+        try std.testing.expectEqual(1, intake.stats.sink_retry_requested);
+        recorder.full = stays_full;
+        try intake.response(a, peer_a, try responseOne(a, 2, bytes), .{ .mono_ms = 75 });
+        intake.expire(76);
+        try std.testing.expect(intake.nextRequest(3, 140) == null);
+        try std.testing.expectEqual(0, intake.pending.count());
+        try std.testing.expectEqual(1, intake.stats.sink_retry_scheduled);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!stays_full)), recorder.count);
+        try std.testing.expectEqual(recorder.count, intake.stats.sink_retry_accepted);
+    }
+}
+
+test "public intake local retry does not hold alternatives or outlive peer and inventory" {
+    for (0..5) |scenario| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bytes = try fixture(a);
+        var recorder: Recorder = .{ .full = true };
+        var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 1, .sink = recorder.sink() };
+        defer intake.deinit();
+        const inventory = try announceOne(a, bytes, 0);
+        try intake.announce(a, peer_a, inventory, 10);
+        const now: i64 = if (scenario == 3) 9980 else 20;
+        _ = intake.nextRequest(1, now).?;
+        if (scenario == 0) try intake.announce(a, peer_b, inventory, now);
+        if (scenario == 4) {
+            const broadcast = try encode(a, @as([]const rlp.RawValue, &.{.{ .value = bytes }}));
+            try intake.broadcast(a, peer_a, broadcast, .{ .mono_ms = now });
+            try std.testing.expectEqual(0, intake.stats.sink_retry_scheduled);
+            try std.testing.expect(intake.findRequest(peer_a, 1) != null);
+            continue;
+        }
+        try intake.response(a, peer_a, try responseOne(a, 1, bytes), .{ .mono_ms = now });
+        if (scenario < 2) {
+            if (scenario == 1) try intake.announce(a, peer_b, inventory, now + 1);
+            try std.testing.expectEqual(peer_b, intake.nextRequest(2, now + 1).?.peer);
+            try std.testing.expectEqual(0, intake.stats.sink_retry_requested);
+            recorder.full = false;
+            try intake.response(a, peer_b, try responseOne(a, 2, bytes), .{ .mono_ms = now + 2 });
+            try std.testing.expectEqual(1, recorder.count);
+            try std.testing.expectEqual(0, intake.stats.sink_retry_accepted);
+        } else {
+            if (scenario == 2) intake.disconnect(peer_a);
+            intake.expire(now + 1);
+            try std.testing.expectEqual(0, intake.pending.count());
+            try std.testing.expect(intake.nextRequest(2, now + 100) == null);
+        }
+    }
+}
+
+test "public intake does not count a retry when two backed off alternatives fill the inventory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try fixture(a);
+    var recorder: Recorder = .{ .full = true };
+    var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 1, .sink = recorder.sink() };
+    defer intake.deinit();
+    const inventory = try announceOne(a, bytes, 0);
+    try intake.announce(a, peer_a, inventory, 10);
+    _ = intake.nextRequest(1, 10).?;
+    for ([_]Peer{ peer_b, .{ .index = 3, .epoch = 2 } }) |peer| {
+        try intake.announce(a, peer, inventory, 15);
+        intake.peer_work[peer.index].retry_after_ms = 1000;
+    }
+    try intake.response(a, peer_a, try responseOne(a, 1, bytes), .{ .mono_ms = 20 });
+    try std.testing.expectEqual(0, intake.stats.sink_retry_scheduled);
+    try std.testing.expect(!intake.pending.get(hash(bytes)).?.sink_retry_used);
+    try std.testing.expect(intake.nextRequest(2, 70) == null);
+    try std.testing.expectEqual(peer_b, intake.nextRequest(2, 1000).?.peer);
+}
+
+test "public intake local retry paces the verified prefix without blocking fresh work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const txs = [_][]const u8{ try fixture(a), try unhex(a, typed2_hex) };
+    var recorder: Recorder = .{ .full = true };
+    var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 1, .sink = recorder.sink() };
+    defer intake.deinit();
+    intake.signature_budget = .{ .last_ms = 0, .milli_tokens = 1000 };
+    try intake.announce(a, peer_a, try batchAnnouncement(a, &txs), 0);
+    _ = intake.nextRequest(1, 0).?;
+    // The alternate has an existing timeout and cannot fetch either tx.
+    try intake.announce(a, peer_b, try batchAnnouncement(a, &txs), 0);
+    intake.peer_work[peer_b.index].retry_after_ms = 1000;
+    try std.testing.expectError(error.SignatureRateLimit, intake.response(a, peer_a, try batchWire(a, &txs, 1), .{ .mono_ms = 0 }));
+    try std.testing.expectEqual(1, intake.stats.sink_retry_scheduled);
+    const fresh = try unhex(a, typed4_hex);
+    try intake.announce(a, peer_a, try announceOne(a, fresh, 4), 1);
+    const early = intake.nextRequest(2, 1).?;
+    try std.testing.expectEqual(1, early.count);
+    try std.testing.expectEqual(hash(fresh), early.hashes[0]);
+    intake.release(intake.findRequest(peer_a, 2).?);
+    try std.testing.expect(intake.nextRequest(3, 49) == null);
+    const paced = intake.nextRequest(3, 50).?;
+    try std.testing.expectEqual(peer_a, paced.peer);
+    try std.testing.expectEqual(1, paced.count);
+    try std.testing.expectEqual(hash(txs[0]), paced.hashes[0]);
+    // An unsolicited broadcast may win the race with a requested retry.
+    recorder.full = false;
+    try intake.broadcast(a, peer_a, try batchWire(a, txs[0..1], null), .{ .mono_ms = 51 });
+    try std.testing.expectEqual(1, recorder.count);
+    try std.testing.expectEqual(0, intake.stats.sink_retry_accepted);
+}
+
 test "public intake owning status retries failed ordinary admission on announcement broadcast and delivery" {
     const Owner = struct {
         admission: Handoff.AdmissionStatus = .pending,
@@ -1081,9 +1252,14 @@ test "public intake empty response disconnect and sink pressure allow another pe
     intake.disconnect(peer_a);
     try intake.announce(a, peer_b, announcement, 7);
     recorder.full = false;
-    _ = intake.nextRequest(4, 8).?;
-    try intake.response(a, peer_b, try responseOne(a, 4, bytes), .{ .mono_ms = 9 });
+    // The alternate was immediately usable at 6. Disconnecting it must
+    // neither erase nor bypass the responder's original local cooldown.
+    try std.testing.expect(intake.nextRequest(4, 8) == null);
+    try std.testing.expect(intake.nextRequest(4, 53) == null);
+    try std.testing.expectEqual(peer_b, intake.nextRequest(4, 54).?.peer);
+    try intake.response(a, peer_b, try responseOne(a, 4, bytes), .{ .mono_ms = 55 });
     try std.testing.expectEqual(1, recorder.count);
+    try std.testing.expectEqual(1, intake.stats.sink_retry_accepted);
 }
 
 test "public intake deferred blobs and wire shape bounds do not create requests" {

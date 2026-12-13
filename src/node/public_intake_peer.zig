@@ -82,6 +82,7 @@ pub const Driver = struct {
             s.expired_requests,            s.frame_rate_drops,            s.signature_rate_drops, s.peer_pending_drops, s.backoff_skips,             s.frame_refused_requests, s.signature_discarded_decoded,
             s.signature_unprocessed_items, s.signature_preserved_decoded,
         });
+        log.info("public_intake_recovery scheduled={} requested={} accepted={}", .{ s.sink_retry_scheduled, s.sink_retry_requested, s.sink_retry_accepted });
         log.info("public_blob_intake_stats requested={} queued={} ready={} failed={} sink_full={} inventory_drops={} request_rate_drops={} frame_rate_drops={}", .{
             s.blob_requested, s.blob_queued, s.blob_ready, s.blob_failed, s.blob_sink_full, s.blob_inventory_drops, s.blob_request_rate_drops, s.blob_frame_rate_drops,
         });

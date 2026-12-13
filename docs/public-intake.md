@@ -56,6 +56,19 @@ transaction is not recorded as delivered. The callback is not permission to
 include a transaction: balance, nonce, intrinsic gas, current fork rules and
 candidate-specific eligibility still require builder validation/execution.
 
+When the sink refuses a verified ordinary response and no alternate advertiser
+is usable by the retry time, intake can retain the responder's advertisement
+for one retry after 50 ms. This requires an available inventory slot after the
+request is released. The original expiry, connection epoch and resource limits
+still apply. Only metadata survives. A retry fetches and verifies the bytes
+again. Alternate advertisers with an inventory slot remain eligible immediately.
+Broadcasts, unverified suffixes and blob responses never schedule this retry.
+
+The `public_intake_recovery` log counts scheduled retries, hashes assigned to
+retry requests, and transactions the sink accepted from those exact requests.
+Assignment happens before a possible send failure. A racing broadcast or a
+different peer's response does not count as a successful retry.
+
 ## Bounds
 
 | Resource | Limit |
