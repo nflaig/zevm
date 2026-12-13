@@ -4,7 +4,7 @@ This opt-in prototype supplies authenticated account/storage/code witnesses for
 an exact execution parent. It does not implement Engine API, accept private
 transactions, or authorize use as a production execution client.
 
-Build with Zig 0.17.0:
+Build with Zig 0.17.1.
 
 ```sh
 zig build zevm test-shadow-state -Doptimize=safe -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3

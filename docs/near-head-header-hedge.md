@@ -95,7 +95,7 @@ are authorized from this worktree.
 
 ## Reproduce the affected tests
 
-Use the repository-pinned Zig 0.17.0 development toolchain. Run each of
+Use the repository-pinned Zig 0.17.1 development toolchain. Run each of
 `zig build test -Doptimize=safe -Dtest-filter=downloader -j2`,
 `zig build test -Doptimize=debug -Dtest-filter=downloader -j2`, and the same two
 commands with `-Dtest-filter=consensus`. The real-provider fixtures are embedded
