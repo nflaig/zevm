@@ -39,6 +39,7 @@ const max_pending = 8192;
 const seen_bits = 1 << 21;
 const seen_bytes = seen_bits / 8;
 const seen_probes = 8;
+const walk_seeds = 8;
 
 const log = std.log.scoped(.discv5);
 
@@ -80,26 +81,37 @@ pub const Server = struct {
     tx_count: usize = 0,
     socket: std.Io.net.Socket,
 
-    record_buf: [300]u8 = undefined,
+    record_buf: [enr.max_record_len]u8 = undefined,
     record_len: usize = 0,
+    record_seq: u64,
     nonce: u96 = 0,
     request_id: u64 = 0,
 
     pending: []Pending,
     seen: []u8,
     seen_salt: [32]u8 = undefined,
+    learned: u4 = 0,
     sessions: cache.StringCache(Session),
     table: Table,
 
     dialer: *Dialer,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, identity: Ecdsa.KeyPair, port: u16, bootnodes: []const enr.Record, dialer: *Dialer) !Self {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        identity: Ecdsa.KeyPair,
+        port: u16,
+        tcp_addr: ?std.Io.net.IpAddress,
+        bootnodes: []const enr.Record,
+        dialer: *Dialer,
+    ) !Self {
         const self_id = nodeId(identity.public_key.toUncompressedSec1()[1..65].*);
         var s = Server{
             .allocator = allocator,
             .io = io,
             .keypair = identity,
             .id = self_id,
+            .record_seq = if (tcp_addr != null) @intCast(std.Io.Clock.now(.real, io).toSeconds()) else 1,
             .socket = try std.Io.net.IpAddress.bind(&.{
                 .ip4 = std.Io.net.Ip4Address.unspecified(port),
             }, io, .{ .mode = .dgram }),
@@ -110,7 +122,15 @@ pub const Server = struct {
             .dialer = dialer,
         };
         for (s.pending) |*slot| slot.valid = false;
-        s.record_len = (try enr.encode(&s.record_buf, identity.secret_key.toBytes(), 1, null, null, null)).len;
+        if (tcp_addr) |advertised| {
+            const ip: ?[4]u8 = switch (advertised) {
+                .ip4 => |a| if (std.mem.allEqual(u8, &a.bytes, 0)) null else a.bytes,
+                .ip6 => return error.Ip6NotSupported,
+            };
+            s.record_len = (try enr.encode(&s.record_buf, identity.secret_key.toBytes(), s.record_seq, ip, port, advertised.getPort())).len;
+        } else {
+            s.record_len = (try enr.encode(&s.record_buf, identity.secret_key.toBytes(), s.record_seq, null, null, null)).len;
+        }
         const now = std.Io.Clock.now(.real, io);
         for (bootnodes) |record| {
             if (record.udp != null)
@@ -149,7 +169,7 @@ pub const Server = struct {
                 &self.rx_msgs,
                 &self.rx_buf,
                 .{},
-                .{ .duration = .{ .raw = .fromSeconds(15), .clock = .real } },
+                .{ .duration = .{ .raw = .fromSeconds(3), .clock = .real } },
             );
             _ = self.io.swapCancelProtection(.blocked);
             for (self.rx_msgs[0..received]) |*msg| {
@@ -193,9 +213,10 @@ pub const Server = struct {
             self.tx_buf = &self.tx_bufs[0];
         }
         if (self.tx_count == 0) return;
-        self.socket.sendMany(self.io, self.tx_msgs[0..self.tx_count], .{}) catch |e| {
-            log.debug("sendMany errored with {} for {} packets", .{ e, self.tx_count });
-        };
+        const err, const sent = self.socket.sendManyTimeout(self.io, self.tx_msgs[0..self.tx_count], .{}, .{
+            .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake },
+        });
+        if (err) |e| log.debug("sendManyTimeout errored with {} after {}/{} packets", .{ e, sent, self.tx_count });
     }
 
     fn nextNonce(self: *Self) [12]u8 {
@@ -342,7 +363,7 @@ pub const Server = struct {
 
         return try self.encodePacket(dest_id, .Message, self.nextNonce(), &self.id, Pong{
             .request_id = ping.request_id,
-            .enr_seq = 1,
+            .enr_seq = self.record_seq,
             .ip = ip_buf[0..ip_len],
             .port = port,
         }, write_key);
@@ -366,17 +387,28 @@ pub const Server = struct {
         var fba = std.heap.FixedBufferAllocator.init(&scratch);
         var nodes: Nodes = undefined;
         _ = try rlp.deserialize(Nodes, fba.allocator(), body, &nodes);
+
         for (nodes.records) |rec| {
-            var res = enr.decode(rec.value) catch continue;
-            if (self.seenBefore(res.record.pubkey)) continue;
-
-            res.record.verify(res.sig_hash) catch continue;
-            _ = self.visit(res.record.pubkey);
-
-            self.findNodes(res.record) catch continue;
+            const next = self.learn(rec.value) orelse continue;
+            if (next.walk) self.findNodes(next.record) catch {};
+            if (next.record.eth != null and next.record.tcpAddr() != null)
+                self.dialer.dial(self.io, next.record);
         }
-
         return null;
+    }
+
+    const Learned = struct { record: enr.Record, walk: bool };
+
+    fn learn(self: *Self, raw: []const u8) ?Learned {
+        var res = enr.decode(raw) catch return null;
+        if (self.seenBefore(res.record.pubkey)) return null;
+        // The new TCP path can run before a UDP exchange. Keep signature
+        // verification ahead of both dial admission and duplicate tracking.
+        res.record.verify(res.sig_hash) catch return null;
+        _ = self.visit(res.record.pubkey);
+        const udp = res.record.udpAddr() != null;
+        if (udp) self.learned +%= 1;
+        return .{ .record = res.record, .walk = udp and self.learned == 0 };
     }
 
     fn handleWhoAreYou(self: *Self, request_nonce: [12]u8, challenge_data: []const u8, from: std.Io.net.IpAddress) ![]u8 {
@@ -397,7 +429,6 @@ pub const Server = struct {
                 std.Io.Clock.now(.real, self.io),
             ),
         }, .{});
-        self.dialer.dial(self.io, handshake.record);
 
         var ad: [512]u8 = undefined;
         @memcpy(ad[0..32], &self.id);
@@ -441,7 +472,7 @@ pub const Server = struct {
         } else {
             self.queueSend(addr, try self.encodePacket(record.node_id.?, .Message, nonce, &self.id, Ping{
                 .request_id = &self.nextRequestId(),
-                .enr_seq = 1,
+                .enr_seq = self.record_seq,
             }, undefined));
         }
     }
@@ -501,9 +532,15 @@ pub const Server = struct {
         var random_bucket: u8 = undefined;
         std.Io.random(self.io, (&random_bucket)[0..1]);
 
+        var seeds: [walk_seeds]enr.Record = undefined;
+        for (self.selectSeeds(random_bucket, &seeds)) |record| self.findNodes(record) catch {};
+    }
+
+    fn selectSeeds(self: *Self, random_bucket: u8, out: *[walk_seeds]enr.Record) []const enr.Record {
+        var seeds: usize = 0;
         for ([_]struct { start: usize, end: usize }{
-            .{ .start = 0, .end = random_bucket },
             .{ .start = random_bucket, .end = 256 },
+            .{ .start = 0, .end = random_bucket },
         }) |range| {
             for (range.start..range.end) |dist| {
                 const bucket = &self.table.buckets[dist];
@@ -511,12 +548,16 @@ pub const Server = struct {
                 while (current_node) |node| {
                     const next_node = node.next;
                     const entry: *List(Table.Entry).Node = @alignCast(@fieldParentPtr("node", node));
-                    if (!self.visit(entry.elem.record.pubkey))
-                        self.findNodes(entry.elem.record) catch {};
+                    if (entry.elem.record.udpAddr() != null and !self.visit(entry.elem.record.pubkey)) {
+                        out[seeds] = entry.elem.record;
+                        seeds += 1;
+                        if (seeds == walk_seeds) return out;
+                    }
                     current_node = next_node;
                 }
             }
         }
+        return out[0..seeds];
     }
 };
 
@@ -679,6 +720,53 @@ fn h(comptime s: []const u8) [s.len / 2]u8 {
     var out: [s.len / 2]u8 = undefined;
     _ = std.fmt.hexToBytes(&out, s) catch unreachable;
     return out;
+}
+
+test "discv5 learned endpoints require valid signatures and sample each sixteenth UDP record" {
+    const a = std.testing.allocator;
+    const server = try a.create(Server);
+    defer a.destroy(server);
+    server.seen = try a.alloc(u8, seen_bytes);
+    defer a.free(server.seen);
+    @memset(server.seen, 0);
+    server.seen_salt = @splat(1);
+    server.learned = 0;
+    var buf: [enr.max_record_len]u8 = undefined;
+    const tcp = try enr.encode(&buf, @splat(66), 1, .{ 127, 0, 0, 1 }, null, 30303);
+    try std.testing.expect(!server.learn(tcp).?.walk);
+    for (1..33) |i| {
+        const bytes = try enr.encode(&buf, @splat(@intCast(i)), 1, .{ 127, 0, 0, 1 }, 30303, 30303);
+        bytes[bytes.len - 1] ^= 1;
+        try std.testing.expect(server.learn(bytes) == null);
+        bytes[bytes.len - 1] ^= 1;
+        const accepted = server.learn(bytes).?;
+        try std.testing.expect(accepted.record.node_id != null);
+        try std.testing.expectEqual(i % 16 == 0, accepted.walk);
+        try std.testing.expect(server.learn(bytes) == null);
+    }
+}
+
+test "discv5 seed walk wraps once, caps at eight and skips previously selected identities" {
+    const a = std.testing.allocator;
+    const server = try a.create(Server);
+    defer a.destroy(server);
+    server.seen = try a.alloc(u8, seen_bytes);
+    defer a.free(server.seen);
+    @memset(server.seen, 0);
+    server.seen_salt = @splat(2);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    server.table = try Table.init(arena.allocator(), @splat(0));
+    var buf: [enr.max_record_len]u8 = undefined;
+    var out: [walk_seeds]enr.Record = undefined;
+    try std.testing.expectEqual(0, server.selectSeeds(255, &out).len);
+    for (1..13) |i| {
+        const rec = try enr.decodeAndVerify(try enr.encode(&buf, @splat(@intCast(i)), 1, .{ 127, 0, 0, 1 }, 30303, null));
+        _ = server.table.addOrUpdate(rec, std.Io.Clock.now(.real, std.testing.io));
+    }
+    try std.testing.expectEqual(8, server.selectSeeds(255, &out).len);
+    try std.testing.expectEqual(4, server.selectSeeds(255, &out).len);
+    try std.testing.expectEqual(0, server.selectSeeds(0, &out).len);
 }
 
 test "ecdh" {

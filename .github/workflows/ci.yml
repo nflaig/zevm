@@ -33,7 +33,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build node
         run: zig build zevm
@@ -60,34 +60,34 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Download and extract state test fixtures
-        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.2/fixtures.tar.gz | tar -xz
+        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz | tar -xz
 
       - name: Run blockchain tests
         run: zig build blockchain-tests -Doptimize=ReleaseSafe -Dfork=${{ matrix.fork }}
 
-  # engine-tests:
-  #   runs-on: ubuntu-24.04
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       fork: [Amsterdam]
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #       with:
-  #         submodules: recursive
+  engine-tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fork: [Amsterdam]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-  #     - uses: mlugg/setup-zig@v2
-  #       with:
-  #         version: 0.17.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
 
-  #     - name: Download and extract blockchain engine test fixtures
-  #       run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.2/fixtures.tar.gz | tar -xz
+      - name: Download and extract blockchain engine test fixtures
+        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz | tar -xz
 
-  #     - name: Run blockchain engine tests
-  #       run: zig build engine-tests -Doptimize=ReleaseSafe -Dfork=${{ matrix.fork }}
+      - name: Run blockchain engine tests
+        run: zig build engine-tests -Doptimize=ReleaseSafe -Dfork=${{ matrix.fork }}
 
   state-tests:
     runs-on: ubuntu-24.04
@@ -102,10 +102,10 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Download and extract state test fixtures
-        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.2/fixtures.tar.gz | tar -xz
+        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz | tar -xz
 
       - name: Run state tests
         run: zig build state-tests -Doptimize=ReleaseSafe -Dfork=${{ matrix.fork }}
@@ -123,10 +123,10 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Download and extract transaction test fixtures
-        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.1/fixtures.tar.gz | tar -xz
+        run: curl -L https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz | tar -xz
 
       - name: Run transaction tests
         run: zig build transaction-tests -Doptimize=ReleaseSafe -Dfork=${{ matrix.fork }}
@@ -144,7 +144,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Download and extract zkEVM test fixtures
         run: |
@@ -172,12 +172,12 @@ jobs:
             nlohmann-json3-dev protobuf-compiler uuid-dev libgrpc++-dev \
             libsecp256k1-dev libsodium-dev libpqxx-dev nasm libopenmpi-dev \
             openmpi-bin openmpi-common libclang-dev clang gcc-riscv64-unknown-elf
-          curl -L https://raw.githubusercontent.com/0xPolygonHermez/zisk/main/ziskup/install.sh | bash -s -- --cpu --nokey --version 0.18.0
+          curl -L https://raw.githubusercontent.com/0xPolygonHermez/zisk/main/ziskup/install.sh | bash -s -- --cpu --nokey
           echo "${XDG_CONFIG_HOME:-$HOME}/.zisk/bin" >> $GITHUB_PATH
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build guest
         run: zig build zisk -Doptimize=ReleaseFast

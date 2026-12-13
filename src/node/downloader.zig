@@ -18,17 +18,18 @@ const bootstrap_db = @import("../db/bootstrap.zig");
 const consensus = @import("consensus.zig");
 const forks = @import("../forks.zig");
 const PublicIntake = @import("public_intake_peer.zig").Driver;
+const trie_db = @import("../db/trie.zig");
 
 const RangeProofVerifier = @import("../trie/range_proof.zig").Verifier;
 const EthDb = @import("../db/eth.zig").Eth;
 const List = @import("../free_list.zig").List;
-const Blockchain = @import("blockchain.zig").Blockchain;
 const max_inflight_requests = 100;
 const max_inflight_requests_per_peer = 2;
 const header_persist_chunk = 1024;
 const batch_storage_code_req_size = 256;
 const min_split_range = std.math.maxInt(u256) / (1 << 16);
 const progress_log_interval: std.Io.Duration = .fromSeconds(8);
+const idle_progress_log_interval: std.Io.Duration = .fromSeconds(60);
 const arena_retain_limit = (32 << 20) - 64;
 // State mutation is not a network frame. A valid BAL can need more than the
 // slab allocator's 32 MiB single-allocation ceiling while resolving trie nodes.
@@ -37,7 +38,7 @@ const arena_retain_limit = (32 << 20) - 64;
 // remain independent admission bounds. Pages are committed only as touched.
 const max_bal_scratch_bytes = 512 << 20;
 const max_snap_flush_queue_bytes = 2048 << 20;
-const max_snap_flush_seconds = 0.5;
+const max_snap_flush: std.Io.Duration = .fromMilliseconds(500);
 const expected_code_count = 20_000_000;
 const hash_window_size = 32 << 10;
 const hash_window_nodes = 2 * hash_window_size + 128;
@@ -63,7 +64,7 @@ pub const Downloader = struct {
 
     io: std.Io,
     allocator: std.mem.Allocator,
-    bc: *Blockchain,
+    cfg: *const @import("config.zig").Config,
     eth_db: *EthDb,
     shadow_snapshots: ?*@import("../db/snapshot.zig").Snapshots = null,
     public_intake: ?*PublicIntake = null,
@@ -168,7 +169,7 @@ pub const Downloader = struct {
     pub fn init(
         io: std.Io,
         allocator: std.mem.Allocator,
-        bc: *Blockchain,
+        cfg: *const @import("config.zig").Config,
         eth_db: *EthDb,
         eth_provider: *eth.Provider,
         snap_provider: *snap.Provider,
@@ -179,12 +180,12 @@ pub const Downloader = struct {
         var stashed_snap_requests = try allocator.alloc(Request(snap.Message), max_inflight_requests);
         stashed_snap_requests.len = 0;
 
-        const head = try bc.head();
+        const head = try eth_db.head();
 
         return .{
             .io = io,
             .allocator = allocator,
-            .bc = bc,
+            .cfg = cfg,
             .eth_db = eth_db,
             .eth_arena = .init(allocator),
             .eth_provider = eth_provider,
@@ -223,19 +224,19 @@ pub const Downloader = struct {
         try select.concurrent(.eth, eth.Provider.next, .{ self.eth_provider, self.io, self.eth_arena.allocator(), self.allocator });
         try select.concurrent(.snap, snap.Provider.next, .{ self.snap_provider, self.io, self.snap_arena.allocator(), self.allocator });
         try select.concurrent(.validated, std.Io.Queue(ValidatedResponse).getOne, .{ &self.validated_responses, self.io });
-        try select.concurrent(.tick, std.Io.sleep, .{ self.io, .fromSeconds(1), .real });
+        try select.concurrent(.tick, std.Io.sleep, .{ self.io, .fromSeconds(1), .awake });
         if (self.consensus_updates) |updates|
             try select.concurrent(.target, std.Io.Queue(consensus.Update).getOne, .{ updates, self.io });
 
         var busy_start = std.Io.Timestamp.now(self.io, .awake);
         while (true) {
             const wait_start = std.Io.Timestamp.now(self.io, .awake);
-            self.metrics.loop_busy_seconds.incrBy(secondsSince(self.io, busy_start));
+            self.metrics.loop_busy_ns.incrBy(@intCast(busy_start.untilNow(self.io, .awake).toNanoseconds()));
             const event = try select.await();
             const cancel_protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(cancel_protection);
             busy_start = std.Io.Timestamp.now(self.io, .awake);
-            self.metrics.loop_wait_seconds.incrBy(secondsSince(self.io, wait_start));
+            self.metrics.loop_wait_ns.incrBy(@intCast(wait_start.untilNow(self.io, .awake).toNanoseconds()));
 
             switch (event) {
                 .eth => |res| {
@@ -269,7 +270,7 @@ pub const Downloader = struct {
                     self.observeHandle(validated.resp.msgName(), busy_start);
                 },
                 .tick => {
-                    defer select.concurrent(.tick, std.Io.sleep, .{ self.io, .fromSeconds(1), .real }) catch |e| std.debug.panic("downloader: failed to spawn task: {}", .{e});
+                    defer select.concurrent(.tick, std.Io.sleep, .{ self.io, .fromSeconds(1), .awake }) catch |e| std.debug.panic("downloader: failed to spawn task: {}", .{e});
                     try self.handleTick();
                     self.observeHandle("tick", busy_start);
                 },
@@ -297,9 +298,10 @@ pub const Downloader = struct {
         self.logProgress();
         if (self.consensus_updates != null) try self.advanceConsensusTarget();
         if (self.shadow_snapshots != null) try self.advanceAncestorDownload();
+        if (self.consensus_updates == null) try self.startSync();
         if (self.header != null) {
             try self.advanceHeaderDownload();
-            if (self.bc.shadow_branches.load(.acquire)) try self.checkHeaderDownloadComplete();
+            if (self.eth_db.shadow_branches.load(.acquire)) try self.checkHeaderDownloadComplete();
         }
         try self.drainSnapFlushQueue();
         if (self.state != null) {
@@ -317,12 +319,12 @@ pub const Downloader = struct {
 
     fn handleEth(self: *Self, received: eth.Provider.ParsedMessage) !bool {
         const peer = received.read.peer;
-        if (self.bc.cfg.chain_id == 560048) {
+        if (self.cfg.chain_id == 560048) {
             const connection = self.eth_provider.peers[peer.peer_index].info.load(.acquire);
             if (connection.offset == 0 or connection.epoch != peer.peer_epoch) return false;
             if (received.msg == .status) {
-                const head = try self.bc.headHeader();
-                if (!validHoodiStatus(self.bc.cfg, received.msg.status, head.number, head.timestamp)) {
+                const head = try self.eth_db.headHeader();
+                if (!validHoodiStatus(self.cfg.*, received.msg.status, head.number, head.timestamp)) {
                     if (self.peer_ranges[peer.peer_index]) |range| {
                         if (range.id.peer_epoch == peer.peer_epoch) self.peer_ranges[peer.peer_index] = null;
                     }
@@ -347,7 +349,7 @@ pub const Downloader = struct {
         var matched: ?*Request(eth.Message) = null;
         switch (received.msg) {
             .status => |status| {
-                if (self.consensus_updates == null) try self.updateTarget(status.latest_block, status.latest_block_hash);
+                if (self.shadow_snapshots != null and self.consensus_updates == null) _ = try self.setTarget(status.latest_block, status.latest_block_hash);
                 self.peer_ranges[peer.peer_index] = .{ .id = peer, .range = .{
                     .earliest_block = status.earliest_block,
                     .latest_block = status.latest_block,
@@ -355,7 +357,7 @@ pub const Downloader = struct {
                 } };
             },
             .block_range_update => |update| {
-                if (self.consensus_updates == null) try self.updateTarget(update.latest_block, update.latest_block_hash);
+                if (self.shadow_snapshots != null and self.consensus_updates == null) _ = try self.setTarget(update.latest_block, update.latest_block_hash);
                 self.peer_ranges[peer.peer_index] = .{ .id = peer, .range = update };
             },
             .block_headers => |headers| matched = self.matchRequest(eth.Message, self.eth_provider, &self.inflight_eth_requests, peer, headers.request_id, .get_block_headers),
@@ -396,11 +398,7 @@ pub const Downloader = struct {
 
     fn startValidation(self: *Self, arena: *std.heap.ArenaAllocator, response: @FieldType(ValidatedResponse, "resp")) !void {
         defer arena.* = .init(self.allocator);
-        self.task_group.concurrent(
-            self.io,
-            validate,
-            .{ self, arena.*, response },
-        ) catch validate(self, arena.*, response);
+        self.task_group.async(self.io, validate, .{ self, arena.*, response });
     }
 
     fn validate(self: *Self, arena: std.heap.ArenaAllocator, response: @FieldType(ValidatedResponse, "resp")) void {
@@ -421,7 +419,7 @@ pub const Downloader = struct {
             },
         };
 
-        self.metrics.verify_seconds.observe(.{ .msg = response.msgName() }, secondsSince(self.io, start)) catch {};
+        self.metrics.verify_ns.observe(.{ .msg = response.msgName() }, @intCast(start.untilNow(self.io, .awake).toNanoseconds())) catch {};
         self.validated_responses.putOneUncancelable(self.io, .{ .arena = gpa, .resp = response, .outcome = outcome }) catch unreachable;
     }
 
@@ -529,7 +527,7 @@ pub const Downloader = struct {
         const start = std.Io.Timestamp.now(self.io, .awake);
         var current_node = self.snap_flush_queue.inner.first;
         while (current_node) |list_node| {
-            if (secondsSince(self.io, start) > max_snap_flush_seconds) return;
+            if (start.untilNow(self.io, .awake).nanoseconds > max_snap_flush.nanoseconds) return;
             current_node = list_node.next;
             const flush = &@as(*List(QueuedSnapFlush).Node, @alignCast(@fieldParentPtr("node", list_node))).elem;
             if (self.hasPrecedingSnapRequest(flush)) continue;
@@ -792,15 +790,15 @@ pub const Downloader = struct {
             // Existing transactional branch metadata supersedes the old append-only
             // header files. Old prototypes can initialize only at their checkpoint;
             // they cannot invent undo history preceding it.
-            self.bc.shadow_branches.store(try branches.state(self.eth_db.kv_store, txn) != null, .release);
-            const saved = try self.bc.readHeader(header.number) orelse return error.StateCheckpointHeaderUnavailable;
+            self.eth_db.shadow_branches.store(try branches.state(self.eth_db.kv_store, txn) != null, .release);
+            const saved = try self.eth_db.readHeader(header.number) orelse return error.StateCheckpointHeaderUnavailable;
             if (!std.meta.eql(saved.hash(), header.hash())) return error.StateCheckpointBranchMismatch;
             try branches.initialize(self.eth_db.kv_store, txn, arena.allocator(), header);
             try owned.commit();
-            self.bc.shadow_branches.store(true, .release);
+            self.eth_db.shadow_branches.store(true, .release);
             self.state = .{ .pivot = header, .phase = .catchup };
             try snapshots.publish(self.allocator);
-            const head = try self.bc.head();
+            const head = try self.eth_db.head();
             self.sync_target = .{ .number = head.number, .hash = head.hash, .cutoff_number = head.number, .cutoff_hash = head.hash };
         } else if (try branches.state(self.eth_db.kv_store, txn) != null) {
             if (!restart_bootstrap) return error.IncompleteStateCheckpoint;
@@ -810,7 +808,7 @@ pub const Downloader = struct {
             try owned.commit();
             self.pending_bootstrap = header;
             log.info("shadow cleared incomplete bootstrap at authorized anchor {} hash {x}; awaiting fresh finalized anchor, no state view published", .{ header.number, header.hash() });
-        } else if ((try self.bc.head()).number != 0) return error.IncompleteStateCheckpoint;
+        } else if ((try self.eth_db.head()).number != 0) return error.IncompleteStateCheckpoint;
         self.shadow_snapshots = snapshots;
     }
 
@@ -842,7 +840,7 @@ pub const Downloader = struct {
     }
 
     fn startBootstrap(self: *Self, header: types.BlockHeader) !void {
-        self.bc.shadow_branches.store(true, .release);
+        self.eth_db.shadow_branches.store(true, .release);
         self.sync_target_mutex.lockUncancelable(self.io);
         self.sync_target = .{ .number = header.number, .hash = header.hash(), .cutoff_number = header.number, .cutoff_hash = header.hash() };
         self.sync_target_mutex.unlock(self.io);
@@ -852,7 +850,7 @@ pub const Downloader = struct {
     }
 
     fn canWaitForHoodiParent(self: *Self) bool {
-        return self.bc.cfg.chain_id == 560048 and self.consensus_updates != null and
+        return self.cfg.chain_id == 560048 and self.consensus_updates != null and
             self.consensus_anchor == null and self.pending_bootstrap == null and
             self.shadow_snapshots != null and self.shadow_snapshots.?.status().count == 0 and
             self.state == null and self.header == null and self.state_heal == null;
@@ -931,7 +929,7 @@ pub const Downloader = struct {
 
     fn logConsensusHeader(self: *Self, req: *const Request(eth.Message), action: []const u8, outcome: []const u8) void {
         std.debug.assert(req.msg == .get_block_headers);
-        const elapsed = if (req.sent_at.nanoseconds == 0) 0 else req.sent_at.untilNow(self.io, .real).toMilliseconds();
+        const elapsed = if (req.sent_at.nanoseconds == 0) 0 else req.sent_at.untilNow(self.io, .awake).toMilliseconds();
         // Empty replies keep the unchanged immediate primary retry policy.
         // Log each common primary transition once per probe, not once per RTT.
         const bit: u8 = if (!req.header_secondary and req.header_generation == self.consensus_probe_generation)
@@ -1044,7 +1042,7 @@ pub const Downloader = struct {
 
     fn selectConsensusTarget(self: *Self, header: types.BlockHeader) !void {
         const hash = header.hash();
-        const head = try self.bc.head();
+        const head = try self.eth_db.head();
         if (std.meta.eql(self.syncTarget().hash, hash)) return;
         self.cancelHeaderRequests(.chain);
         self.header_generation = std.math.add(u64, self.header_generation, 1) catch return error.HeaderGenerationExhausted;
@@ -1065,7 +1063,7 @@ pub const Downloader = struct {
         // is also local. Reuse both instead of fetching the pair from a peer
         // again. Keep the normal branch-selection and BAL/root-validation path;
         // storing a header must never publish unexecuted state as ready.
-        if (self.bc.shadow_branches.load(.acquire) and self.state_heal == null and
+        if (self.eth_db.shadow_branches.load(.acquire) and self.state_heal == null and
             header.number > 0 and header.number - 1 == head.number and
             std.meta.eql(header.parent_hash, head.hash))
         {
@@ -1159,7 +1157,7 @@ pub const Downloader = struct {
         try snapshots_db.writeCheckpoint(self.eth_db.kv_store, txn, arena.allocator(), header);
         try branches.initialize(self.eth_db.kv_store, txn, arena.allocator(), header);
         try owned.commit();
-        self.bc.shadow_branches.store(true, .release);
+        self.eth_db.shadow_branches.store(true, .release);
         try snapshots.publish(self.allocator);
         self.sync_target_mutex.lockUncancelable(self.io);
         self.sync_target.cutoff_number = header.number;
@@ -1170,40 +1168,46 @@ pub const Downloader = struct {
             self.header = .{ .requested_header_head = 0, .requested_header_tail = std.math.maxInt(u64) };
     }
 
-    fn updateTarget(self: *Self, number: u64, hash: [32]u8) !void {
-        const head = try self.bc.head();
-        if (head.number >= number) return;
+    pub fn setTarget(self: *Self, number: u64, hash: [32]u8) !bool {
+        const head = try self.eth_db.head();
+        if (head.number >= number) return false;
 
-        {
-            self.sync_target_mutex.lockUncancelable(self.io);
-            defer self.sync_target_mutex.unlock(self.io);
+        self.sync_target_mutex.lockUncancelable(self.io);
+        defer self.sync_target_mutex.unlock(self.io);
 
-            if (self.sync_target.paused) return;
-            if (self.sync_target.number >= number) return;
-            if (self.sync_target.number <= head.number) self.progress.headers = 0;
+        if (self.sync_target.paused) return false;
+        if (self.sync_target.number >= number) return false;
 
-            self.sync_target = .{
-                .hash = hash,
-                .number = number,
-                .cutoff_number = head.number,
-                .cutoff_hash = head.hash,
+        self.sync_target = .{
+            .hash = hash,
+            .number = number,
+            .cutoff_number = head.number,
+            .cutoff_hash = head.hash,
+        };
+        return true;
+    }
+
+    fn startSync(self: *Self) !void {
+        const head = try self.eth_db.head();
+        if (self.syncTarget().number <= head.number) return;
+
+        if (self.header == null) {
+            self.progress.headers = 0;
+            self.header = .{
+                .requested_header_head = 0,
+                .requested_header_tail = std.math.maxInt(u64),
             };
         }
-
-        if (self.header == null) self.header = .{
-            .requested_header_head = 0,
-            .requested_header_tail = std.math.maxInt(u64),
-        };
         if (self.state == null) {
             if (head.number == 0) {
-                self.state = .{ .pivot = try self.bc.readHeader(0) orelse unreachable };
+                self.state = .{ .pivot = try self.eth_db.readHeader(0) orelse unreachable };
                 try self.state.?.code_hashes.ensureTotalCapacity(std.heap.page_allocator, expected_code_count);
             } else {
                 const pivot = if (self.shadow_snapshots) |snapshots| blk: {
                     const status = snapshots.status();
                     if (status.count == 0) return error.StateNotReady;
                     break :blk status.headers[0];
-                } else try self.bc.headHeader();
+                } else try self.eth_db.headHeader();
                 self.state = .{ .pivot = pivot, .phase = .catchup };
             }
         }
@@ -1212,7 +1216,7 @@ pub const Downloader = struct {
     }
 
     fn sendRequest(self: *Self, provider: anytype, pick_peer_fn: anytype, req: anytype) !void {
-        const sent_at = std.Io.Clock.now(.real, self.io);
+        const sent_at = std.Io.Clock.now(.awake, self.io);
         errdefer {
             req.peer = invalid_peer;
             req.deadline = sent_at;
@@ -1249,11 +1253,11 @@ pub const Downloader = struct {
             const request: *List(Request(Message)).Node = @alignCast(@fieldParentPtr("node", node));
 
             if (request.elem.id == id and std.meta.eql(peer, request.elem.peer) and std.meta.eql(request_tag, request.elem.msg)) {
-                const delay = request.elem.sent_at.untilNow(self.io, .real);
+                const delay = request.elem.sent_at.untilNow(self.io, .awake);
                 provider.observeDelay(peer, request_tag, delay);
-                self.metrics.response_seconds.observe(
+                self.metrics.response_ns.observe(
                     .{ .msg = @tagName(request_tag) },
-                    @as(f64, @floatFromInt(delay.toNanoseconds())) / std.time.ns_per_s,
+                    @intCast(delay.toNanoseconds()),
                 ) catch {};
                 list.inner.remove(node);
                 node.next = null;
@@ -1290,7 +1294,7 @@ pub const Downloader = struct {
     ) void {
         var current_node = list.inner.first;
 
-        const now = std.Io.Clock.now(.real, self.io);
+        const now = std.Io.Clock.now(.awake, self.io);
         while (current_node) |node| {
             const next_node = node.next;
             const request: *List(Request(Message)).Node = @alignCast(@fieldParentPtr("node", node));
@@ -1371,8 +1375,10 @@ pub const Downloader = struct {
     }
 
     fn checkEthRequestTimeouts(self: *Self) !void {
-        self.hedgeConsensusHeader(self.eth_provider, std.Io.Clock.now(.real, self.io), std.Io.Clock.now(.awake, self.io));
-        self.retryNearHeadBal(self.eth_provider, std.Io.Clock.now(.real, self.io));
+        // All request deadlines and the hedge budget use the monotonic clock.
+        const now = std.Io.Clock.now(.awake, self.io);
+        self.hedgeConsensusHeader(self.eth_provider, now, now);
+        self.retryNearHeadBal(self.eth_provider, now);
         self.checkRequestTimeouts(eth.Message, &self.inflight_eth_requests, &self.pending_eth_requests, self.eth_provider);
         self.drainPendingEthRequests();
     }
@@ -1558,7 +1564,7 @@ pub const Downloader = struct {
         heal.bal_hedge = null;
         heal.bal_hedge_winner = req.id;
         log.info("BAL retry response: block {}, request {}, peer {}, winner {s}, elapsed {}ms", .{
-            heal.next_pivot.number, req.id, req.peer, winner, req.sent_at.untilNow(self.io, .real).toMilliseconds(),
+            heal.next_pivot.number, req.id, req.peer, winner, req.sent_at.untilNow(self.io, .awake).toMilliseconds(),
         });
     }
 
@@ -1693,7 +1699,7 @@ pub const Downloader = struct {
         while (status.requested_header_tail > target.cutoff_number) {
             const origin: eth.HashOrNumber, const origin_num = if (status.requested_header_tail == std.math.maxInt(u64))
                 .{ .{ .hash = target.hash }, target.number }
-            else if (self.bc.shadow_branches.load(.acquire) and try self.readDownladedHeader(status.requested_header_tail) != null)
+            else if (self.eth_db.shadow_branches.load(.acquire) and try self.readDownladedHeader(status.requested_header_tail) != null)
                 .{ .{ .hash = (try self.readDownladedHeader(status.requested_header_tail)).?.hash() }, status.requested_header_tail }
             else
                 .{ .{ .number = status.requested_header_tail }, status.requested_header_tail };
@@ -1799,9 +1805,9 @@ pub const Downloader = struct {
         if (!self.pending_eth_requests.empty()) return;
         if (hasHeaderRequest(&self.inflight_eth_requests) or hasHeaderRequest(&self.validating_eth_requests)) return;
 
-        if (self.bc.shadow_branches.load(.acquire)) return self.selectDownloadedBranch(target);
+        if (self.eth_db.shadow_branches.load(.acquire)) return self.selectDownloadedBranch(target);
 
-        const head = try self.bc.head();
+        const head = try self.eth_db.head();
         if (self.shadow_snapshots != null) {
             const cutoff = try self.readDownladedHeader(head.number) orelse return error.MissingDownloadedHeader;
             if (!std.meta.eql(cutoff.hash(), head.hash)) return error.ShadowInitialSyncReorg;
@@ -1818,7 +1824,7 @@ pub const Downloader = struct {
             const count = @min(header_persist_chunk, total - persisted);
             const headers = try self.readDownladedHeaders(self.allocator, first + persisted, count);
             defer self.allocator.free(headers);
-            try self.bc.appendHeaders(headers);
+            try self.eth_db.appendHeaders(headers);
             persisted += count;
         }
 
@@ -1923,7 +1929,7 @@ pub const Downloader = struct {
         const bytes: [*]u8 = @ptrCast(headers.ptr);
         const size = @sizeOf(types.BlockHeader) * headers.len;
 
-        const file = try self.bc.file_storage.openFile(self.io, "downloaded_headers.dat");
+        const file = try (try self.eth_db.headerStorage()).openFile(self.io, "downloaded_headers.dat");
         defer file.release();
         try file.value.file.writePositionalAll(self.io, bytes[0..size], offset);
 
@@ -1946,7 +1952,7 @@ pub const Downloader = struct {
     }
 
     fn readDownladedHeader(self: *Self, number: u64) !?types.BlockHeader {
-        const file = try self.bc.file_storage.openFile(self.io, "downloaded_headers.dat");
+        const file = try (try self.eth_db.headerStorage()).openFile(self.io, "downloaded_headers.dat");
         defer file.release();
 
         const offset = number * @sizeOf(types.BlockHeader);
@@ -1962,7 +1968,7 @@ pub const Downloader = struct {
     }
 
     fn readDownladedHeaders(self: *Self, allocator: std.mem.Allocator, start: u64, count: u64) ![]types.BlockHeader {
-        const file = try self.bc.file_storage.openFile(self.io, "downloaded_headers.dat");
+        const file = try (try self.eth_db.headerStorage()).openFile(self.io, "downloaded_headers.dat");
         defer file.release();
 
         const headers = try allocator.alloc(types.BlockHeader, count);
@@ -1985,19 +1991,19 @@ pub const Downloader = struct {
         var header: types.BlockHeader = std.mem.zeroes(types.BlockHeader);
         const bytes: [*]u8 = @ptrCast(&header);
 
-        const file = try self.bc.file_storage.openFile(self.io, "downloaded_headers.dat");
+        const file = try (try self.eth_db.headerStorage()).openFile(self.io, "downloaded_headers.dat");
         defer file.release();
         try file.value.file.writePositionalAll(self.io, bytes[0..@sizeOf(types.BlockHeader)], offset);
     }
 
     fn clearDownloadedHeaders(self: *Self) !void {
-        const file = try self.bc.file_storage.openFile(self.io, "downloaded_headers.dat");
+        const file = try (try self.eth_db.headerStorage()).openFile(self.io, "downloaded_headers.dat");
         defer file.release();
         try file.value.file.setLength(self.io, 0);
     }
 
     fn readHeader(self: *Self, number: u64) !?types.BlockHeader {
-        return try self.readDownladedHeader(number) orelse self.bc.readHeader(number);
+        return try self.readDownladedHeader(number) orelse self.eth_db.readHeader(number);
     }
 
     fn updatePivot(self: *Self) !void {
@@ -2031,19 +2037,19 @@ pub const Downloader = struct {
 
     // false while headers up to the target are still missing
     fn startStateHeal(self: *Self, cur_pivot: types.BlockHeader, target_pivot: types.BlockHeader) !bool {
-        if (try self.bc.readHeader(target_pivot.number) == null) return false;
+        if (try self.eth_db.readHeader(target_pivot.number) == null) return false;
 
         if (self.state_heal) |*state_heal| {
             state_heal.target_pivot = target_pivot;
             log.info("state heal: target moved to {}", .{target_pivot.number});
         } else {
-            const next_pivot = try self.bc.readHeader(cur_pivot.number + 1) orelse unreachable;
+            const next_pivot = try self.eth_db.readHeader(cur_pivot.number + 1) orelse unreachable;
             if (!std.mem.eql(u8, &next_pivot.parent_hash, &cur_pivot.hash())) return error.Reorg;
             self.state_heal = .{
                 .target_pivot = target_pivot,
                 .next_pivot = next_pivot,
                 .start_number = cur_pivot.number,
-                .started_at = std.Io.Clock.now(.real, self.io),
+                .started_at = std.Io.Clock.now(.awake, self.io),
                 .drain_started_at = std.Io.Clock.now(.awake, self.io),
             };
             log.info("state heal: started, pivot {} -> {} ({} blocks)", .{
@@ -2074,12 +2080,22 @@ pub const Downloader = struct {
             .catchup => {
                 const target = self.syncTarget();
                 if (state.pivot.number < target.number) {
-                    const target_number = if (self.bc.shadow_branches.load(.acquire)) @min(target.number, (try self.bc.head()).number) else target.number;
+                    const target_number = if (self.eth_db.shadow_branches.load(.acquire)) @min(target.number, (try self.eth_db.head()).number) else target.number;
                     if (target_number <= state.pivot.number) return;
-                    const new_pivot = try self.bc.readHeader(target_number) orelse return;
+                    const new_pivot = try self.eth_db.readHeader(target_number) orelse return;
                     if (!try self.startStateHeal(state.pivot, new_pivot)) return;
                     state.pivot = new_pivot;
                     return;
+                }
+
+                if (self.shadow_snapshots == null) {
+                    var owned: kv.OwnedTransaction = .{ .txn = try self.eth_db.kv_store.transaction_rw() };
+                    defer owned.deinit();
+                    try self.eth_db.writeStateHead(owned.txn, .{
+                        .number = state.pivot.number,
+                        .hash = state.pivot.hash(),
+                    });
+                    try owned.commit();
                 }
 
                 self.state = null;
@@ -2174,9 +2190,11 @@ pub const Downloader = struct {
 
         const collector = try allocator.create(trie.NodeCollector);
         collector.* = try .init(allocator, hash_window_nodes);
-        var storage_trie = (try self.eth_db.openStorageTrie(allocator, txn, account_hash, root))
+
+        var resolver = try trie_db.StorageTrieResolver.init(self.eth_db, txn);
+        defer resolver.deinit();
+        var storage_trie = resolver.openTrie(allocator, account_hash, root)
             .withCollector(collector);
-        defer self.eth_db.closeStorageTrie(&storage_trie);
         if (count > 0) try storage_trie.updateNoDeletions(keys[0..count], values[0..count]);
         return .{ if (count < keys.len) null else nextKey(keys[count - 1]), try storage_trie.rootHash(), collector.collected() };
     }
@@ -2199,9 +2217,10 @@ pub const Downloader = struct {
 
         const collector = try allocator.create(trie.NodeCollector);
         collector.* = try .init(allocator, hash_window_nodes);
-        var account_trie = (try self.eth_db.openAccountTrie(allocator, txn, root))
+        var resolver = try trie_db.AccountTrieResolver.init(self.eth_db, txn);
+        defer resolver.deinit();
+        var account_trie = resolver.openTrie(allocator, root)
             .withCollector(collector);
-        defer self.eth_db.closeAccountTrie(&account_trie);
         if (count > 0) try account_trie.updateNoDeletions(keys[0..count], accounts[0..count]);
         return .{ if (count < keys.len) null else nextKey(keys[count - 1]), try account_trie.rootHash(), collector.collected() };
     }
@@ -2346,7 +2365,7 @@ pub const Downloader = struct {
         const build_start = std.Io.Timestamp.now(self.io, .awake);
         var scanned: u64 = 0;
         defer if (scanned > 0) {
-            self.metrics.batch_build_seconds.observe(secondsSince(self.io, build_start));
+            self.metrics.batch_build_ns.observe(@intCast(build_start.untilNow(self.io, .awake).toNanoseconds()));
             self.metrics.batch_accounts_scanned.incrBy(scanned);
         };
 
@@ -2595,7 +2614,7 @@ pub const Downloader = struct {
                 if (state_heal.next_pivot.number + 1 > state_heal.target_pivot.number) {
                     log.info("state heal: done, healed {} blocks in {}s", .{
                         state_heal.target_pivot.number - state_heal.start_number,
-                        state_heal.started_at.durationTo(std.Io.Clock.now(.real, self.io)).toSeconds(),
+                        state_heal.started_at.durationTo(std.Io.Clock.now(.awake, self.io)).toSeconds(),
                     });
                     if (self.bootstrapIncomplete()) {
                         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -2640,7 +2659,7 @@ pub const Downloader = struct {
     // the next block must build on the one just applied, otherwise the header chain reorged under us
     fn advanceNextPivot(self: *Self) !void {
         const state_heal = &self.state_heal.?;
-        const next = try self.bc.readHeader(state_heal.next_pivot.number + 1) orelse unreachable;
+        const next = try self.eth_db.readHeader(state_heal.next_pivot.number + 1) orelse unreachable;
         if (!std.mem.eql(u8, &next.parent_hash, &state_heal.next_pivot.hash())) return error.Reorg;
         state_heal.next_pivot = next;
     }
@@ -2653,7 +2672,7 @@ pub const Downloader = struct {
             state_heal.bal_hashes[count] = header.hash();
             count += 1;
             if (header.number >= state_heal.target_pivot.number) break;
-            header = try self.bc.readHeader(header.number + 1) orelse unreachable;
+            header = try self.eth_db.readHeader(header.number + 1) orelse unreachable;
         }
         self.requestBals(req, state_heal.bal_hashes[0..count]);
     }
@@ -2676,7 +2695,7 @@ pub const Downloader = struct {
                 std.debug.assert(!state_heal.bal_applied);
                 try self.applyBal(bal.parsed);
                 if (hedged) log.info("BAL retry applied: block {}, request {}, heal_elapsed {}ms", .{
-                    state_heal.next_pivot.number, req.id, state_heal.started_at.untilNow(self.io, .real).toMilliseconds(),
+                    state_heal.next_pivot.number, req.id, state_heal.started_at.untilNow(self.io, .awake).toMilliseconds(),
                 });
                 if (state_heal.next_pivot.number >= state_heal.target_pivot.number) {
                     state_heal.bal_applied = true;
@@ -2722,7 +2741,7 @@ pub const Downloader = struct {
         defer owned.deinit();
         const txn = owned.txn;
 
-        const parent = try self.bc.readHeader(self.state_heal.?.next_pivot.number - 1) orelse unreachable;
+        const parent = try self.eth_db.readHeader(self.state_heal.?.next_pivot.number - 1) orelse unreachable;
         const publish_shadow = self.shadow_snapshots != null and self.state.?.phase == .catchup;
         if (publish_shadow) {
             const checkpoint = try @import("../db/snapshot.zig").readCheckpoint(self.eth_db.kv_store, txn, allocator) orelse return error.StateNotReady;
@@ -2730,11 +2749,12 @@ pub const Downloader = struct {
                 !std.meta.eql(checkpoint.hash(), parent.hash())) return error.StateCheckpointBranchMismatch;
         }
         var account_collector = try trie.NodeCollector.init(allocator, bal.len * 66);
+        var resolver = try trie_db.AccountTrieResolver.init(self.eth_db, txn);
+        defer resolver.deinit();
         var account_trie = if (try self.isAccountTrieAvailable(txn, parent.state_root))
-            (try self.eth_db.openAccountTrie(allocator, txn, parent.state_root)).withCollector(&account_collector)
+            resolver.openTrie(allocator, parent.state_root).withCollector(&account_collector)
         else
             null;
-        defer if (account_trie) |*at| self.eth_db.closeAccountTrie(at);
 
         const hashed = try types.HashedBlockAccessLists.init(allocator, bal);
         const previous = if (publish_shadow) try undo.capture(self.eth_db, txn, allocator, parent, hashed) else null;
@@ -2770,7 +2790,7 @@ pub const Downloader = struct {
             const updated: ?types.Account = if (account.isEmpty()) null else account;
             if (account_trie) |*at| try at.updateUnsorted(&.{addr_hash}, &.{updated});
             if (updated) |acc| {
-                try self.eth_db.writeAccount(allocator, txn, addr_hash, acc);
+                try self.eth_db.writeAccount(txn, addr_hash, acc);
             } else try self.eth_db.deleteAccount(txn, addr_hash);
         }
 
@@ -2836,11 +2856,11 @@ pub const Downloader = struct {
         values: []const u256,
     ) !?[32]u8 {
         if (!try self.isStorageTrieAvailable(txn, addr_hash, root)) return null;
-        const st = try self.eth_db.openStorageTrie(allocator, txn, addr_hash, root);
+        var resolver = try trie_db.StorageTrieResolver.init(self.eth_db, txn);
+        defer resolver.deinit();
         // per key: up to 64 inner nodes on its path plus removals from collapses
         var collector = try trie.NodeCollector.init(allocator, slots.len * 66);
-        var storage_trie = st.withCollector(&collector);
-        defer self.eth_db.closeStorageTrie(&storage_trie);
+        var storage_trie = resolver.openTrie(allocator, addr_hash, root).withCollector(&collector);
         try storage_trie.update(slots, values);
         const new_root = try storage_trie.rootHash();
         try self.eth_db.commitStorageTrieNodes(txn, addr_hash, &collector);
@@ -2894,12 +2914,12 @@ pub const Downloader = struct {
     fn commitTxn(self: *Self, owned: *kv.OwnedTransaction, op: []const u8, started_at: std.Io.Timestamp) !void {
         const commit_start = std.Io.Timestamp.now(self.io, .awake);
         try owned.commit();
-        self.metrics.db_commit_seconds.observe(.{ .op = op }, secondsSince(self.io, commit_start)) catch {};
-        self.metrics.db_txn_seconds.observe(.{ .op = op }, secondsSince(self.io, started_at)) catch {};
+        self.metrics.db_commit_ns.observe(.{ .op = op }, @intCast(commit_start.untilNow(self.io, .awake).toNanoseconds())) catch {};
+        self.metrics.db_txn_ns.observe(.{ .op = op }, @intCast(started_at.untilNow(self.io, .awake).toNanoseconds())) catch {};
     }
 
     fn observeHandle(self: *Self, msg: []const u8, started_at: std.Io.Timestamp) void {
-        self.metrics.handle_seconds.observe(.{ .msg = msg }, secondsSince(self.io, started_at)) catch {};
+        self.metrics.handle_ns.observe(.{ .msg = msg }, @intCast(started_at.untilNow(self.io, .awake).toNanoseconds())) catch {};
     }
 
     pub fn writeMetrics(self: *Self, writer: *std.Io.Writer) !void {
@@ -2922,7 +2942,7 @@ pub const Downloader = struct {
         for (request_counts) |c| m.requests.set(.{ .proto = c[0], .state = c[1] }, c[2]) catch {};
 
         m.sync_target.set(self.syncTarget().number);
-        if (self.bc.head()) |head| m.chain_head.set(head.number) else |_| {}
+        if (self.eth_db.head()) |head| m.chain_head.set(head.number) else |_| {}
         m.headers_downloaded.set(self.progress.headers);
         if (self.state) |state| m.pivot.set(state.pivot.number);
         m.state_progress.set(.{ .kind = "accounts" }, keyspacePercent(self.progress.account_keyspace)) catch {};
@@ -2940,9 +2960,11 @@ pub const Downloader = struct {
     }
 
     fn logProgress(self: *Self) void {
-        const now = std.Io.Clock.now(.real, self.io);
+        const now = std.Io.Clock.now(.awake, self.io);
+        const idle = self.header == null and self.state == null and self.state_heal == null;
+        const interval = if (idle) idle_progress_log_interval else progress_log_interval;
         if (self.progress.last_log) |last| {
-            if (last.durationTo(now).nanoseconds < progress_log_interval.nanoseconds) return;
+            if (last.durationTo(now).nanoseconds < interval.nanoseconds) return;
         }
         self.progress.last_log = now;
 
@@ -3027,7 +3049,7 @@ fn hoodiPreforkHeader(header: types.BlockHeader) bool {
         header.block_access_list_hash == null and header.slot_number == null;
 }
 
-fn validHoodiStatus(cfg: @import("blockchain.zig").Config, status: eth.Status, head: u64, time: u64) bool {
+fn validHoodiStatus(cfg: @import("config.zig").Config, status: eth.Status, head: u64, time: u64) bool {
     if (status.protocol_version != 71 or status.network_id != cfg.chain_id or
         !std.meta.eql(status.genesis, cfg.genesis_header.hash())) return false;
     const filter = forks.IdFilter.init(status.genesis, &cfg.fork_schedule);
@@ -3130,7 +3152,7 @@ test "retained EMPTY parent cancels obsolete probes without rewinding warmed FUL
     defer store.deinit() catch unreachable;
     var snapshots: snapshots_db.Snapshots = .{ .io = io, .store = &store };
     defer snapshots.deinit();
-    var parent = @import("blockchain.zig").glamsterdam_devnet8_config.genesis_header;
+    var parent = @import("config.zig").glamsterdam_devnet8_config.genesis_header;
     parent.number = 1;
     var full = parent;
     full.number = 2;
@@ -3189,16 +3211,10 @@ test "consensus direct extension reuses verified target and checkpoint without a
     defer store.deinit() catch unreachable;
     var files = try @import("../db/file.zig").Storage.init(io, a, path[0..length]);
     defer files.deinit(io, a) catch unreachable;
-    var db = EthDb.init(&store);
-    var bc: Blockchain = .{
-        .cfg = @import("blockchain.zig").glamsterdam_devnet8_config,
-        .io = io,
-        .allocator = a,
-        .eth_db = &db,
-        .file_storage = &files,
-        .shadow_branches = .init(true),
-    };
-    var parent = bc.cfg.genesis_header;
+    var db = EthDb.initWithHeaders(io, a, &store, &files);
+    const cfg = @import("config.zig").glamsterdam_devnet8_config;
+    db.shadow_branches.store(true, .release);
+    var parent = cfg.genesis_header;
     parent.number = 10;
     parent.block_access_list_hash = @splat(0x44);
     parent.slot_number = 20;
@@ -3226,7 +3242,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     // State is NOT marked ready before the normal BAL/root validation finishes.
     var eth_provider = try eth.Provider.init(arena.allocator());
     var snap_provider = try snap.Provider.init(arena.allocator());
-    var downloader = try Downloader.init(io, arena.allocator(), &bc, &db, &eth_provider, &snap_provider);
+    var downloader = try Downloader.init(io, arena.allocator(), &cfg, &db, &eth_provider, &snap_provider);
     downloader.shadow_snapshots = &snapshots;
     downloader.consensus_anchor = .{ .beacon_root = @splat(8), .execution_hash = parent.hash(), .slot = 20 };
     downloader.consensus_update = .{
@@ -3262,7 +3278,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     downloader.consensus_update.?.head.hash = child.hash();
     try downloader.handleConsensusHeader(lookup, lookup_result);
     try std.testing.expectEqual(null, downloader.header);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     try std.testing.expectEqual(parent.hash(), downloader.state.?.pivot.hash());
     try std.testing.expectEqual(parent.hash(), snapshots.status().headers[0].hash());
     try std.testing.expectError(error.StateViewUnavailable, snapshots.acquire(child.hash(), child.state_root));
@@ -3284,7 +3300,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     try std.testing.expectEqual(child.parent_hash, sibling.parent_hash);
     try std.testing.expectEqual(sibling.hash(), downloader.sync_target.hash);
     try std.testing.expect(downloader.header != null);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     try std.testing.expectEqual(0, downloader.progress.headers);
     try std.testing.expectError(error.StateViewUnavailable, snapshots.acquire(sibling.hash(), sibling.state_root));
 
@@ -3296,7 +3312,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     next.slot_number = 22;
     try downloader.selectConsensusTarget(next);
     try std.testing.expect(downloader.header != null);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     try std.testing.expectEqual(parent.hash(), lease.header.hash());
 
     // Height gaps and broken parent links use the normal
@@ -3321,7 +3337,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
         };
         try downloader.selectConsensusTarget(other);
         try std.testing.expect(downloader.header != null);
-        try std.testing.expectEqual(parent.hash(), (try bc.head()).hash);
+        try std.testing.expectEqual(parent.hash(), (try db.head()).hash);
         try std.testing.expectEqual(parent.hash(), snapshots.status().headers[0].hash());
         try std.testing.expectEqual(0, downloader.progress.headers);
     }
@@ -3360,7 +3376,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     try std.testing.expectEqual(2, downloader.free_eth_requests.inner.len());
     try std.testing.expectEqual(1, downloader.validating_eth_requests.inner.len());
     try std.testing.expect(downloader.header != null);
-    try std.testing.expectEqual(parent.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(parent.hash(), (try db.head()).hash);
     try std.testing.expectEqual(child.hash(), (try downloader.readDownladedHeader(child.number)).?.hash());
     try std.testing.expectEqual(null, try downloader.readDownladedHeader(old_descendant.number));
     try downloader.handleValidated(.{
@@ -3380,7 +3396,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
     try std.testing.expectEqual(2, downloader.progress.headers);
     try downloader.checkHeaderDownloadComplete();
     try std.testing.expectEqual(null, downloader.header);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     try std.testing.expectError(error.StateViewUnavailable, snapshots.acquire(child.hash(), child.state_root));
 
     // Header reuse still goes through BAL hash gating, state-root calculation
@@ -3390,7 +3406,7 @@ test "consensus direct extension reuses verified target and checkpoint without a
         .next_pivot = child,
         .target_pivot = child,
         .start_number = parent.number,
-        .started_at = .now(io, .real),
+        .started_at = .now(io, .awake),
         .bal_requested = true,
     };
     const bal_req = downloader.free_eth_requests.pop().?;
@@ -3421,23 +3437,23 @@ test "consensus direct extension reuses verified target and checkpoint without a
     lookup_headers[0] = sibling;
     lookup_hashes[0] = sibling.hash();
     try downloader.handleConsensusHeader(sibling_lookup, lookup_result);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     const sibling_range = downloader.pending_eth_requests.pop().?;
     try downloader.handleHeaders(sibling_range, lookup_result);
-    try std.testing.expectEqual(child.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(child.hash(), (try db.head()).hash);
     try downloader.advanceHeaderDownload();
     const ancestry_range = downloader.pending_eth_requests.pop().?;
     try std.testing.expectEqual(2, ancestry_range.msg.get_block_headers.range.amount);
     try downloader.handleHeaders(ancestry_range, .{ .headers = .{ .headers = old_headers[0..2], .hashes = old_hashes[0..2] } });
     try std.testing.expectEqual(null, downloader.header);
-    try std.testing.expectEqual(sibling.hash(), (try bc.head()).hash);
+    try std.testing.expectEqual(sibling.hash(), (try db.head()).hash);
     try std.testing.expectEqual(parent.hash(), downloader.state.?.pivot.hash());
     try std.testing.expectError(error.StateViewUnavailable, snapshots.acquire(sibling.hash(), sibling.state_root));
     downloader.state_heal = .{
         .next_pivot = sibling,
         .target_pivot = sibling,
         .start_number = parent.number,
-        .started_at = .now(io, .real),
+        .started_at = .now(io, .awake),
         .bal_requested = true,
     };
     try downloader.handleBals(downloader.free_eth_requests.pop().?, .{ .bals = &bals });
@@ -3495,9 +3511,10 @@ test "cleared unverified startup awaits a fresh finalized anchor beyond the roll
     defer store.deinit() catch unreachable;
     var files = try @import("../db/file.zig").Storage.init(io, a, path[0..length]);
     defer files.deinit(io, a) catch unreachable;
-    var db = EthDb.init(&store);
-    var bc: Blockchain = .{ .cfg = @import("blockchain.zig").glamsterdam_devnet8_config, .io = io, .allocator = alloc, .eth_db = &db, .file_storage = &files, .shadow_branches = .init(true) };
-    var previous = bc.cfg.genesis_header;
+    var db = EthDb.initWithHeaders(io, alloc, &store, &files);
+    const cfg = @import("config.zig").glamsterdam_devnet8_config;
+    db.shadow_branches.store(true, .release);
+    var previous = cfg.genesis_header;
     previous.number = 10;
     previous.slot_number = 20;
     previous.block_access_list_hash = @splat(1);
@@ -3505,7 +3522,7 @@ test "cleared unverified startup awaits a fresh finalized anchor beyond the roll
     {
         var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
         defer owned.deinit();
-        try db.writeAccount(alloc, owned.txn, types.keccakOfU160(1), types.EmptyAccount);
+        try db.writeAccount(owned.txn, types.keccakOfU160(1), types.EmptyAccount);
         try branches.initialize(&store, owned.txn, alloc, previous);
         var encoded = std.array_list.Managed(u8).init(alloc);
         try rlp.serialize(consensus.Anchor, alloc, old_anchor, &encoded);
@@ -3516,7 +3533,7 @@ test "cleared unverified startup awaits a fresh finalized anchor beyond the roll
     defer views.deinit();
     var eth_provider = try eth.Provider.init(alloc);
     var snap_provider = try snap.Provider.init(alloc);
-    var d = try Downloader.init(io, alloc, &bc, &db, &eth_provider, &snap_provider);
+    var d = try Downloader.init(io, alloc, &cfg, &db, &eth_provider, &snap_provider);
     defer d.task_group.cancel(io);
     defer if (d.state) |*state| state.code_hashes.deinit(std.heap.page_allocator);
     try d.enableShadow(&views, true);
@@ -3601,15 +3618,16 @@ test "incomplete bootstrap advances only a finalized linked root and publishes a
     defer store.deinit() catch unreachable;
     var files = try @import("../db/file.zig").Storage.init(io, a, path[0..length]);
     defer files.deinit(io, a) catch unreachable;
-    var db = EthDb.init(&store);
-    var bc: Blockchain = .{ .cfg = @import("blockchain.zig").glamsterdam_devnet8_config, .io = io, .allocator = alloc, .eth_db = &db, .file_storage = &files, .shadow_branches = .init(true) };
+    var db = EthDb.initWithHeaders(io, alloc, &store, &files);
+    const cfg = @import("config.zig").glamsterdam_devnet8_config;
+    db.shadow_branches.store(true, .release);
     const address: u160 = 1;
     const key = types.keccakOfU160(address);
     var account = types.EmptyAccount;
     account.balance = 10;
     var account_trie = @import("../trie/account_trie.zig").AccountTrie.init(alloc);
     try account_trie.updateUnsorted(&.{key}, &.{account});
-    var parent = bc.cfg.genesis_header;
+    var parent = cfg.genesis_header;
     parent.number = 10;
     parent.slot_number = 20;
     parent.block_access_list_hash = @splat(1);
@@ -3617,7 +3635,7 @@ test "incomplete bootstrap advances only a finalized linked root and publishes a
     {
         var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
         defer owned.deinit();
-        try db.writeAccount(alloc, owned.txn, key, account);
+        try db.writeAccount(owned.txn, key, account);
         try branches.initialize(&store, owned.txn, alloc, parent);
         try owned.commit();
     }
@@ -3638,7 +3656,7 @@ test "incomplete bootstrap advances only a finalized linked root and publishes a
     defer views.deinit();
     var eth_provider = try eth.Provider.init(alloc);
     var snap_provider = try snap.Provider.init(alloc);
-    var d = try Downloader.init(io, alloc, &bc, &db, &eth_provider, &snap_provider);
+    var d = try Downloader.init(io, alloc, &cfg, &db, &eth_provider, &snap_provider);
     defer d.task_group.cancel(io);
     d.shadow_snapshots = &views;
     d.consensus_anchor = .{ .beacon_root = @splat(1), .execution_hash = parent.hash(), .slot = 20 };
@@ -3655,7 +3673,7 @@ test "incomplete bootstrap advances only a finalized linked root and publishes a
     snap_provider.peers[0].info.store(.{ .epoch = 1, .offset = 32 }, .release);
     d.peer_ranges[0] = .{ .id = peer, .range = .{ .earliest_block = 0, .latest_block = child.number, .latest_block_hash = child.hash() } };
     const snap_req = d.free_snap_requests.pop().?;
-    snap_req.* = .{ .id = 1, .peer = peer, .sent_at = .now(io, .real), .deadline = .now(io, .real), .msg = .{
+    snap_req.* = .{ .id = 1, .peer = peer, .sent_at = .now(io, .awake), .deadline = .now(io, .awake), .msg = .{
         .get_account_range = .{ .root = parent.state_root, .origin = @splat(0), .limit = @splat(0xff) },
     } };
     d.validating_snap_requests.push(snap_req);
@@ -3749,8 +3767,8 @@ test "unavailable SNAP state backs off only one connection and exact requested r
     filter.state_root = @splat(1);
     var req: Request(snap.Message) = .{
         .id = 1,
-        .sent_at = .now(io, .real),
-        .deadline = .now(io, .real),
+        .sent_at = .now(io, .awake),
+        .deadline = .now(io, .awake),
         .peer = .{ .peer_index = 0, .peer_epoch = 10 },
         .msg = .{ .get_account_range = .{ .root = @splat(1), .origin = @splat(0), .limit = @splat(0xff) } },
     };
@@ -3780,8 +3798,9 @@ test "bootstrap healing refreshes changed incomplete storage account before reta
     defer store.deinit() catch unreachable;
     var files = try @import("../db/file.zig").Storage.init(io, a, path[0..length]);
     defer files.deinit(io, a) catch unreachable;
-    var db = EthDb.init(&store);
-    var bc: Blockchain = .{ .cfg = @import("blockchain.zig").glamsterdam_devnet8_config, .io = io, .allocator = alloc, .eth_db = &db, .file_storage = &files, .shadow_branches = .init(true) };
+    var db = EthDb.initWithHeaders(io, alloc, &store, &files);
+    const cfg = @import("config.zig").glamsterdam_devnet8_config;
+    db.shadow_branches.store(true, .release);
     const address: u160 = 1;
     const key = types.keccakOfU160(address);
     var slots = [_]u256{ 1, 2 };
@@ -3797,7 +3816,7 @@ test "bootstrap healing refreshes changed incomplete storage account before reta
     account.storage_hash = try old_storage.rootHash();
     var old_accounts = @import("../trie/account_trie.zig").AccountTrie.init(alloc);
     try old_accounts.updateUnsorted(&.{key}, &.{account});
-    var parent_header = bc.cfg.genesis_header;
+    var parent_header = cfg.genesis_header;
     parent_header.number = 10;
     parent_header.slot_number = 20;
     parent_header.block_access_list_hash = @splat(1);
@@ -3805,7 +3824,7 @@ test "bootstrap healing refreshes changed incomplete storage account before reta
     {
         var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
         defer owned.deinit();
-        try db.writeAccount(alloc, owned.txn, key, account);
+        try db.writeAccount(owned.txn, key, account);
         // Only the first storage chunk has arrived; the second is outstanding.
         try db.writeStorage(owned.txn, key, slot_hashes[0], 7);
         try branches.initialize(&store, owned.txn, alloc, parent_header);
@@ -3842,7 +3861,7 @@ test "bootstrap healing refreshes changed incomplete storage account before reta
     defer views.deinit();
     var eth_provider = try eth.Provider.init(alloc);
     var snap_provider = try snap.Provider.init(alloc);
-    var d = try Downloader.init(io, alloc, &bc, &db, &eth_provider, &snap_provider);
+    var d = try Downloader.init(io, alloc, &cfg, &db, &eth_provider, &snap_provider);
     defer d.task_group.cancel(io);
     d.shadow_snapshots = &views;
     d.consensus_anchor = .{ .beacon_root = @splat(1), .execution_hash = child.hash(), .slot = 52 };
@@ -3853,8 +3872,8 @@ test "bootstrap healing refreshes changed incomplete storage account before reta
     d.stashed_snap_requests[0] = .{
         .id = 10,
         .peer = invalid_peer,
-        .sent_at = .now(io, .real),
-        .deadline = .now(io, .real),
+        .sent_at = .now(io, .awake),
+        .deadline = .now(io, .awake),
         .storage_roots = &pending_roots,
         .msg = .{ .get_storage_ranges = .{ .root_hash = parent_header.state_root, .account_hashes = &pending_accounts, .starting_hash = slot_hashes[1] } },
     };
@@ -3920,8 +3939,8 @@ test "healed storage resumes only authenticated nonempty accounts and preserves 
     defer store.deinit() catch unreachable;
     var files = try @import("../db/file.zig").Storage.init(io, a, path[0..length]);
     defer files.deinit(io, a) catch unreachable;
-    var db = EthDb.init(&store);
-    var bc: Blockchain = .{ .cfg = @import("blockchain.zig").glamsterdam_devnet8_config, .io = io, .allocator = alloc, .eth_db = &db, .file_storage = &files };
+    var db = EthDb.initWithHeaders(io, alloc, &store, &files);
+    const cfg = @import("config.zig").glamsterdam_devnet8_config;
     const keys = [_][32]u8{ @splat(0x11), @splat(0x22), @splat(0x33), @splat(0x44), @splat(0x55) };
     var storage_trie = @import("../trie/storage_trie.zig").StorageTrie.init(alloc);
     try storage_trie.update(&.{types.keccakOfU256(1)}, &.{7});
@@ -3937,7 +3956,7 @@ test "healed storage resumes only authenticated nonempty accounts and preserves 
     const present_accounts = [_]types.Account{ empty_account, nonempty_account, nonempty_account, empty_account };
     var account_trie = @import("../trie/account_trie.zig").AccountTrie.init(alloc);
     try account_trie.updateUnsorted(&present_keys, &.{ empty_account, nonempty_account, nonempty_account, empty_account });
-    var header = bc.cfg.genesis_header;
+    var header = cfg.genesis_header;
     header.state_root = try account_trie.rootHash();
     {
         var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
@@ -3945,10 +3964,10 @@ test "healed storage resumes only authenticated nonempty accounts and preserves 
         try branches.initialize(&store, owned.txn, alloc, header);
         try owned.commit();
     }
-    bc.shadow_branches.store(true, .release);
+    db.shadow_branches.store(true, .release);
     var eth_provider = try eth.Provider.init(alloc);
     var snap_provider = try snap.Provider.init(alloc);
-    var d = try Downloader.init(io, alloc, &bc, &db, &eth_provider, &snap_provider);
+    var d = try Downloader.init(io, alloc, &cfg, &db, &eth_provider, &snap_provider);
     defer d.task_group.cancel(io);
     d.state = .{ .pivot = header, .phase = .storage };
     const accounts = try alloc.alloc(@typeInfo(@FieldType(snap.AccountRange, "accounts")).pointer.child, present_keys.len);
@@ -3999,8 +4018,8 @@ test "healed storage resumes only authenticated nonempty accounts and preserves 
         d.stashed_snap_requests[0] = .{
             .id = 10,
             .peer = invalid_peer,
-            .sent_at = .now(io, .real),
-            .deadline = .now(io, .real),
+            .sent_at = .now(io, .awake),
+            .deadline = .now(io, .awake),
             .keyspace = .{ 100, 200 },
             .storage_roots = request_roots[0..case.indices.len],
             .msg = .{ .get_storage_ranges = .{
@@ -4263,15 +4282,16 @@ fn slimToFullAccount(slim: snap.SlimAccount) types.Account {
 }
 
 const Metrics = struct {
-    const duration_buckets: []const f64 = &.{ 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 };
+    const ms = std.time.ns_per_ms;
+    const duration_buckets: []const u64 = &.{ 1 * ms, 5 * ms, 10 * ms, 50 * ms, 100 * ms, 250 * ms, 500 * ms, 1000 * ms, 2500 * ms, 5000 * ms, 10000 * ms, 30000 * ms };
     const MsgLabels = struct { msg: []const u8 };
     const RequestLabels = struct { proto: []const u8, state: []const u8 };
     const KindLabels = struct { kind: []const u8 };
     const OpLabels = struct { op: []const u8 };
 
-    loop_busy_seconds: prom.Counter(f64),
-    loop_wait_seconds: prom.Counter(f64),
-    handle_seconds: prom.HistogramVec(f64, MsgLabels, duration_buckets),
+    loop_busy_ns: prom.Counter(u64),
+    loop_wait_ns: prom.Counter(u64),
+    handle_ns: prom.HistogramVec(u64, MsgLabels, duration_buckets),
     requests_sent: prom.CounterVec(u64, MsgLabels),
     request_timeouts: prom.CounterVec(u64, MsgLabels),
     bal_early_retry_attempts: prom.Counter(u64),
@@ -4279,8 +4299,9 @@ const Metrics = struct {
     bal_early_retry_no_peer: prom.Counter(u64),
     bal_early_retry_empty: prom.Counter(u64),
     bal_early_retry_expired: prom.Counter(u64),
-    response_seconds: prom.HistogramVec(f64, MsgLabels, duration_buckets),
-    verify_seconds: prom.HistogramVec(f64, MsgLabels, duration_buckets),
+
+    response_ns: prom.HistogramVec(u64, MsgLabels, duration_buckets),
+    verify_ns: prom.HistogramVec(u64, MsgLabels, duration_buckets),
     requests: prom.GaugeVec(u64, RequestLabels),
     sync_target: prom.Gauge(u64),
     chain_head: prom.Gauge(u64),
@@ -4288,10 +4309,10 @@ const Metrics = struct {
     pivot: prom.Gauge(u64),
     state_progress: prom.GaugeVec(f64, KindLabels),
     heal_blocks_remaining: prom.Gauge(u64),
-    db_txn_seconds: prom.HistogramVec(f64, OpLabels, duration_buckets),
-    db_commit_seconds: prom.HistogramVec(f64, OpLabels, duration_buckets),
+    db_txn_ns: prom.HistogramVec(u64, OpLabels, duration_buckets),
+    db_commit_ns: prom.HistogramVec(u64, OpLabels, duration_buckets),
     db_size_bytes: prom.Gauge(u64),
-    batch_build_seconds: prom.Histogram(f64, duration_buckets),
+    batch_build_ns: prom.Histogram(u64, duration_buckets),
     batch_accounts_scanned: prom.Counter(u64),
     snap_flush_queue_entries: prom.Gauge(u64),
     snap_flush_queue_bytes: prom.Gauge(u64),
@@ -4300,28 +4321,28 @@ const Metrics = struct {
 
     fn init(allocator: std.mem.Allocator, io: std.Io) !Metrics {
         const opts: prom.RegistryOpts = .{};
-        var handle_seconds: @FieldType(Metrics, "handle_seconds") = try .init(allocator, io, "downloader_handle_seconds", .{ .help = "Time the downloader loop spent handling a message or tick" }, opts);
-        errdefer handle_seconds.deinit();
+        var handle_ns: @FieldType(Metrics, "handle_ns") = try .init(allocator, io, "downloader_handle_nanoseconds", .{ .help = "Time the downloader loop spent handling a message or tick" }, opts);
+        errdefer handle_ns.deinit();
         var requests_sent: @FieldType(Metrics, "requests_sent") = try .init(allocator, io, "downloader_requests_sent_total", .{ .help = "Requests sent to peers" }, opts);
         errdefer requests_sent.deinit();
         var request_timeouts: @FieldType(Metrics, "request_timeouts") = try .init(allocator, io, "downloader_request_timeouts_total", .{ .help = "Requests that timed out" }, opts);
         errdefer request_timeouts.deinit();
-        var response_seconds: @FieldType(Metrics, "response_seconds") = try .init(allocator, io, "downloader_response_seconds", .{ .help = "Time from sending a request to matching its response" }, opts);
-        errdefer response_seconds.deinit();
-        var verify_seconds: @FieldType(Metrics, "verify_seconds") = try .init(allocator, io, "downloader_verify_seconds", .{ .help = "Time spent verifying a snap response off the downloader loop" }, opts);
-        errdefer verify_seconds.deinit();
+        var response_ns: @FieldType(Metrics, "response_ns") = try .init(allocator, io, "downloader_response_nanoseconds", .{ .help = "Time from sending a request to matching its response" }, opts);
+        errdefer response_ns.deinit();
+        var verify_ns: @FieldType(Metrics, "verify_ns") = try .init(allocator, io, "downloader_verify_nanoseconds", .{ .help = "Time spent verifying a snap response off the downloader loop" }, opts);
+        errdefer verify_ns.deinit();
         var requests: @FieldType(Metrics, "requests") = try .init(allocator, io, "downloader_requests", .{ .help = "Requests by protocol and state" }, opts);
         errdefer requests.deinit();
         var state_progress: @FieldType(Metrics, "state_progress") = try .init(allocator, io, "downloader_state_progress", .{ .help = "State download progress in percent of the keyspace" }, opts);
         errdefer state_progress.deinit();
-        var db_txn_seconds: @FieldType(Metrics, "db_txn_seconds") = try .init(allocator, io, "downloader_db_txn_seconds", .{ .help = "Write transaction duration from begin to commit, by operation" }, opts);
-        errdefer db_txn_seconds.deinit();
-        const db_commit_seconds: @FieldType(Metrics, "db_commit_seconds") = try .init(allocator, io, "downloader_db_commit_seconds", .{ .help = "Write transaction commit duration, by operation" }, opts);
+        var db_txn_ns: @FieldType(Metrics, "db_txn_ns") = try .init(allocator, io, "downloader_db_txn_nanoseconds", .{ .help = "Write transaction duration from begin to commit, by operation" }, opts);
+        errdefer db_txn_ns.deinit();
+        const db_commit_ns: @FieldType(Metrics, "db_commit_ns") = try .init(allocator, io, "downloader_db_commit_nanoseconds", .{ .help = "Write transaction commit duration, by operation" }, opts);
 
         return .{
-            .loop_busy_seconds = .init("downloader_loop_busy_seconds_total", .{ .help = "Time the downloader loop spent processing" }, opts),
-            .loop_wait_seconds = .init("downloader_loop_wait_seconds_total", .{ .help = "Time the downloader loop spent waiting for messages" }, opts),
-            .handle_seconds = handle_seconds,
+            .loop_busy_ns = .init("downloader_loop_busy_nanoseconds_total", .{ .help = "Time the downloader loop spent processing" }, opts),
+            .loop_wait_ns = .init("downloader_loop_wait_nanoseconds_total", .{ .help = "Time the downloader loop spent waiting for messages" }, opts),
+            .handle_ns = handle_ns,
             .requests_sent = requests_sent,
             .request_timeouts = request_timeouts,
             .bal_early_retry_attempts = .init("downloader_bal_early_retry_attempts_total", .{ .help = "Bounded near-head BAL alternate-peer send attempts" }, opts),
@@ -4329,8 +4350,9 @@ const Metrics = struct {
             .bal_early_retry_no_peer = .init("downloader_bal_early_retry_no_peer_total", .{ .help = "Eligible near-head BAL ticks with no alternate peer" }, opts),
             .bal_early_retry_empty = .init("downloader_bal_early_retry_empty_total", .{ .help = "Empty hedged BAL responses ignored while retaining the other peer" }, opts),
             .bal_early_retry_expired = .init("downloader_bal_early_retry_expired_total", .{ .help = "BAL hedges retired at the original request deadline" }, opts),
-            .response_seconds = response_seconds,
-            .verify_seconds = verify_seconds,
+
+            .response_ns = response_ns,
+            .verify_ns = verify_ns,
             .requests = requests,
             .sync_target = .init("downloader_sync_target", .{ .help = "Block number the downloader is syncing towards" }, opts),
             .chain_head = .init("downloader_chain_head", .{ .help = "Last header persisted in the chain" }, opts),
@@ -4338,10 +4360,10 @@ const Metrics = struct {
             .pivot = .init("downloader_pivot", .{ .help = "State download pivot block" }, opts),
             .state_progress = state_progress,
             .heal_blocks_remaining = .init("downloader_heal_blocks_remaining", .{ .help = "Blocks left to heal, 0 when not healing" }, opts),
-            .db_txn_seconds = db_txn_seconds,
-            .db_commit_seconds = db_commit_seconds,
+            .db_txn_ns = db_txn_ns,
+            .db_commit_ns = db_commit_ns,
             .db_size_bytes = .init("downloader_db_size_bytes", .{ .help = "Current size of the state database file" }, opts),
-            .batch_build_seconds = .init("downloader_batch_build_seconds", .{ .help = "Time spent building storage and code request batches" }, opts),
+            .batch_build_ns = .init("downloader_batch_build_nanoseconds", .{ .help = "Time spent building storage and code request batches" }, opts),
             .batch_accounts_scanned = .init("downloader_batch_accounts_scanned_total", .{ .help = "Accounts scanned while building storage and code request batches" }, opts),
             .snap_flush_queue_entries = .init("downloader_snap_flush_queue_entries", .{ .help = "Snap responses waiting to be written to the database" }, opts),
             .snap_flush_queue_bytes = .init("downloader_snap_flush_queue_bytes", .{ .help = "Memory held by the snap responses waiting to be written" }, opts),
@@ -4420,7 +4442,7 @@ const BalRetryTestFixture = struct {
     store: kv.Store,
     files: @import("../db/file.zig").Storage,
     db: EthDb,
-    bc: Blockchain,
+    cfg: @import("config.zig").Config,
     snapshots: snapshots_db.Snapshots,
     eth_provider: eth.Provider,
     snap_provider: snap.Provider,
@@ -4459,16 +4481,10 @@ const BalRetryTestFixture = struct {
         errdefer self.store.deinit() catch unreachable;
         self.files = try @import("../db/file.zig").Storage.init(io, std.testing.allocator, path);
         errdefer self.files.deinit(io, std.testing.allocator) catch unreachable;
-        self.db = EthDb.init(&self.store);
-        self.bc = .{
-            .cfg = @import("blockchain.zig").glamsterdam_devnet8_config,
-            .io = io,
-            .allocator = allocator,
-            .eth_db = &self.db,
-            .file_storage = &self.files,
-            .shadow_branches = .init(true),
-        };
-        self.parent = self.bc.cfg.genesis_header;
+        self.db = EthDb.initWithHeaders(io, allocator, &self.store, &self.files);
+        self.db.shadow_branches.store(true, .release);
+        self.cfg = @import("config.zig").glamsterdam_devnet8_config;
+        self.parent = self.cfg.genesis_header;
         self.parent.number = 100;
         self.parent.slot_number = 20;
         self.parent.block_access_list_hash = @splat(0x44);
@@ -4512,7 +4528,7 @@ const BalRetryTestFixture = struct {
 
         self.eth_provider = try eth.Provider.init(allocator);
         self.snap_provider = try snap.Provider.init(allocator);
-        self.downloader = try Downloader.init(io, allocator, &self.bc, &self.db, &self.eth_provider, &self.snap_provider);
+        self.downloader = try Downloader.init(io, allocator, &self.cfg, &self.db, &self.eth_provider, &self.snap_provider);
         self.downloader.shadow_snapshots = &self.snapshots;
         self.downloader.consensus_anchor = .{ .beacon_root = @splat(8), .execution_hash = self.parent.hash(), .slot = 20 };
         self.downloader.consensus_update = .{
@@ -4523,7 +4539,7 @@ const BalRetryTestFixture = struct {
         self.updates = .init(&self.updates_storage);
         self.downloader.consensus_updates = &self.updates;
         if (select_child) try self.downloader.selectConsensusTarget(self.child);
-        try std.testing.expectEqual(if (select_child) self.child.hash() else self.parent.hash(), (try self.bc.head()).hash);
+        try std.testing.expectEqual(if (select_child) self.child.hash() else self.parent.hash(), (try self.db.head()).hash);
         try std.testing.expectEqual(self.parent.hash(), self.snapshots.status().headers[0].hash());
         try std.testing.expect(self.downloader.inflight_eth_requests.empty());
 
@@ -4542,7 +4558,7 @@ const BalRetryTestFixture = struct {
         self.enablePeer(alternate, 0, self.child.number);
         // Deterministic synthetic tick times remain in the recent past, so
         // real response RTT observation never receives a future sent_at.
-        self.sent_at = .fromNanoseconds(std.Io.Clock.now(.real, io).nanoseconds - 10 * std.time.ns_per_s);
+        self.sent_at = .fromNanoseconds(std.Io.Clock.now(.awake, io).nanoseconds - 10 * std.time.ns_per_s);
         self.hashes = .{self.child.hash()};
         if (!select_child) return;
         self.downloader.state_heal = .{
@@ -5072,7 +5088,7 @@ test "near-head BAL retry budget survives empty wrong-commitment and normal-time
         try std.testing.expectEqual(null, try f.takeWrite());
     }
     const before_timeout = f.request.id;
-    f.request.deadline = .fromNanoseconds(std.Io.Clock.now(.real, std.testing.io).nanoseconds - std.time.ns_per_ms);
+    f.request.deadline = .fromNanoseconds(std.Io.Clock.now(.awake, std.testing.io).nanoseconds - std.time.ns_per_ms);
     f.downloader.checkRequestTimeouts(eth.Message, &f.downloader.inflight_eth_requests, &f.downloader.pending_eth_requests, &f.eth_provider);
     f.downloader.drainPendingEthRequests();
     try std.testing.expect(f.request.id != before_timeout);
@@ -5263,7 +5279,7 @@ fn checkBalScratchFailure(backing: std.mem.Allocator) !void {
     f.child.state_root = try expected.rootHash();
     f.downloader.consensus_update.?.head.hash = f.child.hash();
     try f.downloader.selectConsensusTarget(f.child);
-    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .real) };
+    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .awake) };
     var scratch = std.heap.ArenaAllocator.init(backing);
     defer scratch.deinit();
     f.downloader.applyBalWithScratch(&bal, scratch.allocator()) catch |err| {
@@ -5286,7 +5302,7 @@ test "BAL scratch allocation failures abort all account undo and checkpoint writ
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkBalScratchFailure, .{});
 }
 
-test "BAL scratch crosses the network slab ceiling and preserves checkpoint leases and undo" {
+test "BAL scratch crosses the former 32 MiB network slab ceiling and preserves checkpoint leases and undo" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5328,12 +5344,14 @@ test "BAL scratch crosses the network slab ceiling and preserves checkpoint leas
     std.crypto.hash.sha3.Keccak256.hash(encoded.items, &f.child.block_access_list_hash.?, .{});
     f.downloader.consensus_update.?.head.hash = f.child.hash();
     try f.downloader.selectConsensusTarget(f.child);
-    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .real) };
+    f.downloader.state_heal = .{ .next_pivot = f.child, .target_pivot = f.child, .start_number = f.parent.number, .started_at = .now(std.testing.io, .awake) };
     const parent_lease = try f.snapshots.acquire(f.parent.hash(), f.parent.state_root);
     defer parent_lease.deinit();
 
     var slabs = @import("../devp2p/allocator.zig").SlabAllocator.init(a);
-    var old_scratch = std.heap.ArenaAllocator.init(slabs.allocator());
+    // Reproduce the old 32 MiB allocation failure even with the new 512 MiB slabs.
+    var capped = std.heap.FixedBufferAllocator.init(try a.alloc(u8, 32 << 20));
+    var old_scratch = std.heap.ArenaAllocator.init(capped.allocator());
     defer old_scratch.deinit();
     try std.testing.expectError(error.OutOfMemory, f.downloader.applyBalWithScratch(&bal, old_scratch.allocator()));
     {
@@ -5348,8 +5366,9 @@ test "BAL scratch crosses the network slab ceiling and preserves checkpoint leas
     defer child_lease.deinit();
     try std.testing.expectEqual(null, try f.db.readAccount(parent_lease.txn, types.keccakOfU160(1)));
     try std.testing.expectEqual(account, (try f.db.readAccount(child_lease.txn, types.keccakOfU160(1))).?);
-    var storage = try f.db.openStorageTrie(a, child_lease.txn, types.keccakOfU160(1), account.storage_hash);
-    defer f.db.closeStorageTrie(&storage);
+    var storage_resolver = try trie_db.StorageTrieResolver.init(&f.db, child_lease.txn);
+    defer storage_resolver.deinit();
+    var storage = storage_resolver.openTrie(a, types.keccakOfU160(1), account.storage_hash);
     for ([_]usize{ 0, count / 2, count - 1 }) |i| {
         const raw = (try storage.inner.getAuthenticated(types.keccakOfU256(i))).?;
         var value: u256 = undefined;
@@ -5406,7 +5425,7 @@ test "near-head BAL retry production heal and timeout driver dispatch a bounded 
     try std.testing.expectEqual(null, try f.takeWrite());
     // Only the send time is backdated. The actual sendRequest-assigned
     // deadline and real one-second owner callback are preserved.
-    f.request.sent_at = std.Io.Clock.now(.real, std.testing.io).addDuration(.fromSeconds(-2));
+    f.request.sent_at = std.Io.Clock.now(.awake, std.testing.io).addDuration(.fromSeconds(-2));
     const original = f.request.*;
     try f.downloader.handleTick();
     // A production BAL request does not initialize unused SNAP-only fields.
@@ -5579,7 +5598,7 @@ const HeaderProbeTest = struct {
 
     fn begin(self: *@This()) !*Request(eth.Message) {
         try std.testing.expectEqual(null, self.f.downloader.state_heal);
-        try std.testing.expectEqual(self.f.parent.hash(), (try self.f.bc.head()).hash);
+        try std.testing.expectEqual(self.f.parent.hash(), (try self.f.db.head()).hash);
         try self.f.downloader.advanceConsensusTarget();
         const primary = self.request(false).?;
         try std.testing.expectEqual(@as(i64, 15000), primary.sent_at.durationTo(primary.deadline).toMilliseconds());
@@ -5596,7 +5615,7 @@ const HeaderProbeTest = struct {
 
     fn hedge(self: *@This(), primary: *Request(eth.Message)) !*Request(eth.Message) {
         // Change only age; the real send-assigned fifteen-second deadline stays.
-        primary.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+        primary.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
         try self.f.downloader.handleTick();
         try std.testing.expect(self.request(true) != null);
         const alternate = self.request(true).?;
@@ -5635,7 +5654,7 @@ test "current head header hedge real owner avoids silent fifteen second probe wi
         defer control.deinit();
         const req = try control.begin();
         const id = req.id;
-        req.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-12));
+        req.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-12));
         req.deadline = req.sent_at.addDuration(.fromSeconds(15));
         // Exercise the exact pre-existing timeout path at one full slot: the
         // silent request remains owned, with no response/retry/state available.
@@ -5697,7 +5716,7 @@ test "current head header hedge exact threshold no alternate and failed send pre
     try h.init();
     defer h.deinit();
     const primary = try h.begin();
-    primary.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+    primary.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
     const original = primary.*;
     h.f.downloader.hedgeConsensusHeader(&h.f.eth_provider, primary.sent_at.addDuration(.fromNanoseconds(std.time.ns_per_s - 1)), .fromNanoseconds(0));
     try std.testing.expectEqual(null, try h.f.takeWrite());
@@ -5799,7 +5818,7 @@ test "current head header hedge both valid completions elect exactly one winner"
         const one_first = one.resp.eth.req.id == first_id;
         try h.f.downloader.handleValidated(if (one_first) one else two);
         try std.testing.expectEqual(null, h.f.downloader.consensus_probe);
-        try std.testing.expectEqual(h.f.child.hash(), (try h.f.bc.head()).hash);
+        try std.testing.expectEqual(h.f.child.hash(), (try h.f.db.head()).hash);
         try h.f.downloader.handleValidated(if (one_first) two else one);
         try std.testing.expectEqual(max_inflight_requests, h.f.downloader.free_eth_requests.inner.len());
         try std.testing.expect(h.f.downloader.validating_eth_requests.empty());
@@ -5816,7 +5835,7 @@ test "current head header hedge supersession and EMPTY reanchoring preserve glob
     const d = &h.f.downloader;
     const primary = try h.begin();
     const first_generation = d.consensus_probe_generation;
-    primary.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+    primary.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
     const mono: std.Io.Timestamp = .fromNanoseconds(10 * std.time.ns_per_s);
     d.hedgeConsensusHeader(&h.f.eth_provider, primary.sent_at.addDuration(.fromSeconds(1)), mono);
     const old_alt = h.request(true).?.*;
@@ -5835,13 +5854,13 @@ test "current head header hedge supersession and EMPTY reanchoring preserve glob
     try std.testing.expectEqual(first_generation + 2, d.consensus_probe_generation);
     try std.testing.expectEqual(mono.addDuration(header_hedge_interval), d.consensus_header_budget.next_at.?);
     const current = h.request(false).?;
-    current.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+    current.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
     const wall = current.sent_at.addDuration(.fromSeconds(1));
     d.hedgeConsensusHeader(&h.f.eth_provider, wall, mono.addDuration(.fromNanoseconds(std.time.ns_per_s - 1)));
     try std.testing.expectEqual(null, h.request(true));
     try h.f.finishValidation();
     try std.testing.expectEqual(@as(usize, 0), h.f.peer_slots[0].disconnect_epoch.load(.acquire));
-    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.bc.head()).hash);
+    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     const bytes = try h.encodeHeader(h.f.child);
     try std.testing.expect(!try h.f.deliverHeader(old_alt.peer, old_alt.id, &.{bytes}));
     // A legitimate new probe gets its allowance exactly one second later,
@@ -5876,7 +5895,7 @@ test "current head header hedge wrong wire identity and timeout retain ordinary 
     reused_peer.peer_epoch += 1;
     try std.testing.expect(!try h.f.deliverHeader(reused_peer, alternate.id, &.{bytes}));
     try std.testing.expectEqual(2, d.inflight_eth_requests.inner.len());
-    primary.deadline = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-1));
+    primary.deadline = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-1));
     alternate.deadline = primary.deadline;
     try d.checkEthRequestTimeouts();
     try std.testing.expectEqual(null, h.request(true));
@@ -5884,7 +5903,7 @@ test "current head header hedge wrong wire identity and timeout retain ordinary 
     try std.testing.expectEqual(1, try h.f.drainWrites());
     const reissued = h.request(false).?;
     try std.testing.expect(reissued.id != old_primary.id and reissued.id != old_alt.id);
-    reissued.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+    reissued.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
     d.hedgeConsensusHeader(&h.f.eth_provider, reissued.sent_at.addDuration(.fromSeconds(1)), .fromNanoseconds(std.math.maxInt(i96)));
     try std.testing.expectEqual(1, d.consensus_header_budget.count);
     try std.testing.expectEqual(null, try h.f.takeWrite());
@@ -5901,7 +5920,7 @@ test "current head header hedge excludes scope and pool pressure without spendin
     defer h.deinit();
     const d = &h.f.downloader;
     const primary = try h.begin();
-    primary.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+    primary.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
     const now = primary.sent_at.addDuration(.fromSeconds(1));
     const mono: std.Io.Timestamp = .fromNanoseconds(0);
     d.consensus_updates = null;
@@ -5957,7 +5976,7 @@ test "current head header hedge post decode rejection releases real worker arena
     try std.testing.expectEqual(@as(usize, 0), h.f.peer_slots[0].disconnect_epoch.load(.acquire));
     try std.testing.expectEqual(null, try h.f.takeWrite());
     try std.testing.expectEqual(null, h.f.snapshots.status().find(pre_fork.hash()));
-    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.bc.head()).hash);
+    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
 }
 
 test "current head header hedge stale header metadata cannot change reused BAL timeout" {
@@ -5973,7 +5992,7 @@ test "current head header hedge stale header metadata cannot change reused BAL t
     defer f.deinit();
     f.request.header_purpose = .consensus;
     f.request.header_secondary = true;
-    f.request.deadline = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-1));
+    f.request.deadline = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-1));
     const original = f.request.*;
     try f.downloader.checkEthRequestTimeouts();
     try std.testing.expectEqual(1, f.downloader.inflight_eth_requests.inner.len());
@@ -6007,7 +6026,7 @@ test "current head header hedge cancellation joins workers before stale result d
     for (0..2) |_| try d.handleValidated(try d.validated_responses.getOne(std.testing.io));
     try std.testing.expect(d.validating_eth_requests.empty());
     try std.testing.expectEqual(max_inflight_requests, d.free_eth_requests.inner.len());
-    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.bc.head()).hash);
+    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     try std.testing.expectEqual(null, h.f.snapshots.status().find(h.f.child.hash()));
     try std.testing.expectEqual(null, try h.f.takeWrite());
 }
@@ -6027,7 +6046,7 @@ test "current head header hedge sustained head changes do not stall or mint allo
             _ = try h.f.drainWrites();
         }
         const req = h.request(false).?;
-        req.sent_at = std.Io.Clock.real.now(std.testing.io).addDuration(.fromSeconds(-2));
+        req.sent_at = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(-2));
         const wall = req.sent_at.addDuration(.fromSeconds(1));
         const mono: std.Io.Timestamp = .fromNanoseconds(@as(i96, @intCast(i)) * std.time.ns_per_s);
         if (i != 0) {
@@ -6050,7 +6069,7 @@ const HoodiBootstrapTest = struct {
     store: kv.Store,
     files: @import("../db/file.zig").Storage,
     db: EthDb,
-    bc: Blockchain,
+    cfg: @import("config.zig").Config,
     views: snapshots_db.Snapshots,
     eth_provider: eth.Provider,
     snap_provider: snap.Provider,
@@ -6068,13 +6087,14 @@ const HoodiBootstrapTest = struct {
         const len = try self.dir.dir.realPathFile(io, "db", &path);
         self.store = try kv.Store.initBounded(a, path[0..len], 64 << 20, 1 << 20);
         self.files = try @import("../db/file.zig").Storage.init(io, a, path[0..len]);
-        self.db = EthDb.init(&self.store);
         const alloc = self.arena.allocator();
-        self.bc = try Blockchain.init(io, alloc, @import("blockchain.zig").hoodi_config, &self.files, &self.db);
+        self.db = EthDb.initWithHeaders(io, alloc, &self.store, &self.files);
+        self.cfg = @import("config.zig").hoodi_config;
+        try self.db.appendHeader(&self.cfg.genesis_header);
         self.views = .{ .io = io, .store = &self.store };
         self.eth_provider = try eth.Provider.init(alloc);
         self.snap_provider = try snap.Provider.init(alloc);
-        self.downloader = try Downloader.init(io, alloc, &self.bc, &self.db, &self.eth_provider, &self.snap_provider);
+        self.downloader = try Downloader.init(io, alloc, &self.cfg, &self.db, &self.eth_provider, &self.snap_provider);
         try self.downloader.enableShadow(&self.views, true);
         self.updates = .init(&self.buffer);
         try self.downloader.enableConsensus(&self.updates);
@@ -6126,7 +6146,7 @@ test "Hoodi fresh bootstrap waits for the first finalized post-Gloas execution p
     try f.init();
     defer f.deinit();
     const d = &f.downloader;
-    var fulu = f.bc.cfg.genesis_header;
+    var fulu = f.cfg.genesis_header;
     fulu.number = 100;
     fulu.timestamp = @import("../forks.zig").hoodi_amsterdam_time - 12;
     fulu.requests_hash = @splat(2);
@@ -6174,7 +6194,7 @@ test "Hoodi initial parent wait rejects wrong hashes malformed and post-fork hea
     try f.init();
     defer f.deinit();
     const d = &f.downloader;
-    var old = f.bc.cfg.genesis_header;
+    var old = f.cfg.genesis_header;
     old.number = 100;
     old.timestamp = forks.hoodi_amsterdam_time - 12;
     old.requests_hash = @splat(1);
@@ -6216,7 +6236,7 @@ test "Hoodi initial parent wait rejects wrong hashes malformed and post-fork hea
     try f.expectUnavailable();
     // A same-header non-Hoodi lookup has no exception even when called through
     // the owner directly with a captured permission from a different context.
-    f.bc.cfg.chain_id = 11155111;
+    f.cfg.chain_id = 11155111;
     try std.testing.expectError(error.PostGloasRequired, f.accept(req, old));
 }
 
@@ -6228,7 +6248,7 @@ test "Hoodi Status rejects foreign network genesis fork protocol before peer or 
     const d = &f.downloader;
     // Reuse the real framed ETH fixture; its existing checkpoint must remain
     // byte-for-byte unchanged by network admission, independently of sync.
-    f.bc.cfg = @import("blockchain.zig").hoodi_config;
+    f.cfg = @import("config.zig").hoodi_config;
     const intake = @import("public_intake.zig");
     const Never = struct {
         fn accept(_: *anyopaque, _: intake.Record) bool {
@@ -6240,12 +6260,12 @@ test "Hoodi Status rejects foreign network genesis fork protocol before peer or 
     defer source.deinit();
     var driver: PublicIntake = .{ .source = &source, .provider = &f.eth_provider };
     d.public_intake = &driver;
-    const head = try f.bc.headHeader();
-    const filter = forks.IdFilter.init(f.bc.genesisHash(), &f.bc.cfg.fork_schedule);
+    const head = try f.db.headHeader();
+    const filter = forks.IdFilter.init(f.cfg.genesis_header.hash(), &f.cfg.fork_schedule);
     const good: eth.Status = .{
         .protocol_version = 71,
         .network_id = 560048,
-        .genesis = f.bc.genesisHash(),
+        .genesis = f.cfg.genesis_header.hash(),
         .fork_id = filter.currentId(head.number, head.timestamp),
         .earliest_block = 0,
         .latest_block = 1000,
@@ -6258,7 +6278,7 @@ test "Hoodi Status rejects foreign network genesis fork protocol before peer or 
     cases[3].protocol_version = 70;
     var cancelled_schedule = forks.hoodi_schedule;
     cancelled_schedule.inner[@backingInt(forks.Fork.Amsterdam)] = 1793036568;
-    const cancelled_filter = forks.IdFilter.init(f.bc.genesisHash(), &cancelled_schedule);
+    const cancelled_filter = forks.IdFilter.init(f.cfg.genesis_header.hash(), &cancelled_schedule);
     cases[4].fork_id = cancelled_filter.currentId(100, forks.hoodi_amsterdam_time - 1);
     const peer = BalRetryTestFixture.old_peer;
     for (cases) |bad| {
@@ -6279,7 +6299,7 @@ test "Hoodi Status rejects foreign network genesis fork protocol before peer or 
         try std.testing.expectEqual(0, source.stats.announced);
         try std.testing.expectEqual(0, source.stats.decoded);
         try std.testing.expectEqual(0, source.pending.count());
-        try std.testing.expectEqual(f.parent.hash(), (try f.bc.head()).hash);
+        try std.testing.expectEqual(f.parent.hash(), (try f.db.head()).hash);
         try std.testing.expectEqual(f.parent.hash(), f.snapshots.status().headers[0].hash());
         try std.testing.expectEqual(null, d.state_heal);
         try std.testing.expect(d.pending_snap_requests.empty());
@@ -6309,7 +6329,7 @@ test "Hoodi existing checkpoints cannot use the initial parent wait exception" {
     var h: HeaderProbeTest = undefined;
     try h.init();
     defer h.deinit();
-    h.f.bc.cfg = @import("blockchain.zig").hoodi_config;
+    h.f.cfg = @import("config.zig").hoodi_config;
     var before = h.f.child;
     before.timestamp = forks.hoodi_amsterdam_time - 12;
     before.block_access_list_hash = null;
@@ -6324,6 +6344,6 @@ test "Hoodi existing checkpoints cannot use the initial parent wait exception" {
     try std.testing.expectError(error.PostGloasRequired, h.f.downloader.handleValidated(result));
     try h.f.downloader.task_group.await(std.testing.io);
     try std.testing.expectEqual(null, h.f.downloader.hoodi_waiting_parent);
-    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.bc.head()).hash);
+    try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     try std.testing.expectEqual(h.f.parent.hash(), h.f.snapshots.status().headers[0].hash());
 }

@@ -27,20 +27,18 @@ pub fn init(gpa: std.mem.Allocator, bytes: []const u8, comptime cfg: Config) !By
     while (pc < bytes.len) {
         const opcode = bytes[pc];
         const imm_len = immediateLength(cfg, bytes, pc);
-        threaded_code[pc] = jump_table[opcode];
-        // Immediate bytes aren't instructions, leave their function pointers null
-        @memset(threaded_code[pc + 1 ..][0..imm_len], null);
-
-        switch (opcode) {
+        if (imm_len > 0) {
+            threaded_code[pc] = jump_table[opcode];
+            // Immediate bytes aren't instructions, leave their function pointers null
+            threaded_code[pc + 1 ..][0..32].* = @splat(null);
+            pc += 1 + imm_len;
+        } else {
             // An immediate in the invalid range isn't skipped and the instruction is invalid
-            Opcode.DUPN.byte(), Opcode.SWAPN.byte(), Opcode.EXCHANGE.byte() => if (cfg.fork.isEnabled(.Amsterdam) and
-                imm_len == 0 and pc + 1 < bytes.len)
-            {
-                threaded_code[pc] = jump_table[Opcode.INVALID.byte()];
-            },
-            else => {},
+            const invalid_imm = cfg.fork.isEnabled(.Amsterdam) and pc + 1 < bytes.len and
+                (opcode == Opcode.DUPN.byte() or opcode == Opcode.SWAPN.byte() or opcode == Opcode.EXCHANGE.byte());
+            threaded_code[pc] = jump_table[if (invalid_imm) Opcode.INVALID.byte() else opcode];
+            pc += 1;
         }
-        pc += 1 + imm_len;
     }
     @memset(threaded_code[pc..], jump_table[Opcode.STOP.byte()]);
 
@@ -55,15 +53,13 @@ pub fn deinit(self: *const Bytecode, gpa: std.mem.Allocator) void {
 }
 
 // Checks if the given program counter is a valid jump destionation
-pub fn isValidJumpDest(self: *const Bytecode, pc: u256) ?InstructionPointer {
+pub fn isValidJumpDest(self: *const Bytecode, pc: u256, comptime jumpdest_fn: ops.Fn) ?InstructionPointer {
     if (pc >= self.bytes.len) {
         @branchHint(.unlikely);
         return null;
     }
     const truncated_pc: usize = @intCast(pc);
-    if (self.threaded_code[truncated_pc] == null or
-        self.bytes[truncated_pc] != Opcode.JUMPDEST.byte())
-    {
+    if (self.threaded_code[truncated_pc] != @as(ops.FnOpaquePtr, @ptrCast(@alignCast(jumpdest_fn)))) {
         @branchHint(.unlikely);
         return null;
     }
@@ -71,7 +67,7 @@ pub fn isValidJumpDest(self: *const Bytecode, pc: u256) ?InstructionPointer {
 }
 
 // Fills bytes read from the bytecode to the given value and clears the upper bytes that were not used
-pub fn readBytesToValue(self: *const Bytecode, ip: InstructionPointer, comptime size: usize, value: *u256) void {
+pub fn readBytesToValue(self: *const Bytecode, ip: InstructionPointer, comptime size: usize, value: *align(32) u256) void {
     comptime std.debug.assert(size <= 32);
 
     const start = ip - self.threaded_code.ptr;

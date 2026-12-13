@@ -105,17 +105,12 @@ const Handler = struct {
                 args[1] = io;
                 args[2] = allocator;
 
-                // Parsed slices can be borrowed by the handler and its result.
+                // Handlers and their results may borrow parsed argument slices.
                 // Keep them alive until the result has been serialized too.
                 var args_arena = std.heap.ArenaAllocator.init(allocator);
                 defer args_arena.deinit();
-                if (args.len > 3) {
-                    const JsonArgs = ExtractSubTuple(FullArgs, 3);
-                    const parsed = try std.json.parseFromSliceLeaky(JsonArgs, args_arena.allocator(), args_json.raw, .{});
-                    inline for (3..args.len) |index| {
-                        args[index] = parsed[index - 3];
-                    }
-                }
+                if (args.len > 3) parseParams(FullArgs, &args, args_arena.allocator(), args_json.raw) catch |err|
+                    return if (err == error.OutOfMemory) err else Server.Errors.InvalidParams;
 
                 const result = try @call(.auto, impl, args);
                 const Result = @TypeOf(result);
@@ -205,8 +200,18 @@ pub const RawJson = struct {
     }
 };
 
-fn ExtractSubTuple(comptime FullTuple: type, comptime start_idx: usize) type {
-    return @Tuple(@typeInfo(FullTuple).@"struct".field_types[start_idx..]);
+// Parses the params array into args[3..], omitted trailing params are null if optional.
+fn parseParams(comptime Args: type, args: *Args, allocator: std.mem.Allocator, json: []const u8) !void {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, json);
+    const options: std.json.ParseOptions = .{ .max_value_len = json.len, .allocate = .alloc_if_needed };
+    if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+    inline for (3..args.len) |index| {
+        const T = @TypeOf(args[index]);
+        if (try scanner.peekNextTokenType() == .array_end) {
+            if (comptime @typeInfo(T) == .optional) args[index] = null else return error.MissingField;
+        } else args[index] = try std.json.innerParse(T, allocator, &scanner, options);
+    }
+    if (try scanner.next() != .array_end) return error.UnexpectedToken;
 }
 
 test "RPC handler cancellation propagates without producing an error response" {
@@ -255,12 +260,16 @@ test "server" {
             if (a == b) return error.No;
             return self.a + a + b;
         }
+        pub fn echo(_: *Self, _: std.Io, _: std.mem.Allocator, values: []const u64) ![]const u64 {
+            return values;
+        }
     };
 
     var api: API = .{};
     var server: Server = .{};
     defer server.deinit(std.testing.allocator);
     try server.register(std.testing.allocator, "sum", &api, API.sum);
+    try server.register(std.testing.allocator, "echo", &api, API.echo);
 
     for ([_]struct {
         input: []const u8,
@@ -288,6 +297,22 @@ test "server" {
             ,
             .expected =
             \\{"jsonrpc":"2.0","error":{"code":-32601,"message":"MethodNotFound"},"id":1}
+            ,
+        },
+        .{
+            .input =
+            \\{"jsonrpc":"2.0","method":"echo","params":[[1,2,3]],"id":1}
+            ,
+            .expected =
+            \\{"jsonrpc":"2.0","result":[1,2,3],"id":1}
+            ,
+        },
+        .{
+            .input =
+            \\{"jsonrpc":"2.0","method":"echo","params":[[1,2,true]],"id":1}
+            ,
+            .expected =
+            \\{"jsonrpc":"2.0","error":{"code":-32602,"message":"InvalidParams"},"id":1}
             ,
         },
         .{

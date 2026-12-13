@@ -28,7 +28,7 @@
 
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
 
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
@@ -57,16 +57,16 @@
             .hash = "clap-0.12.0-oBajB4XpAQCF1WRKnD5KOKPsnwwT_NNdAJ7Ww3irYJac",
         },
         .rlp = .{
-            .url = "git+https://github.com/omerfirmak/zig-rlp.git?ref=master#14e7ae0ca436b7da8757cae85534e106a56484c8",
-            .hash = "rlp-0.1.0-7i0JtOdxAQAXssoxmWSskPlqQaihG1P_nPIYPx7jvVRT",
+            .url = "git+https://github.com/omerfirmak/zig-rlp.git?ref=master#1e95f084fa82bb6f82fd5dbea407cd5f5a2492f1",
+            .hash = "rlp-0.1.0-7i0JtCJ2AQBXwbluISZk3QXZ3y3pZch9NFCfS2VSQMcs",
         },
-        .ssz = .{
-            .url = "git+https://github.com/omerfirmak/ssz.zig.git#614e40cb5a532f911057bb887db28b768bed1537",
-            .hash = "ssz-0.0.9-Lfwd6_s1BAC_I_Ynhg1B3diXN-H_vVn5EFLStuss6uR-",
+        .lodestar_z = .{
+            .url = "git+https://github.com/ChainSafe/lodestar#e429fd2dcaba1dfebdf4d8b35f787d510e201e47",
+            .hash = "lodestar_z-0.0.0-pE5cY7uRUgC7mJQgda-gIHFPXdUs3LeObvTLvizXuq0o",
         },
         .zisk = .{
-            .url = "git+https://github.com/0xPolygonHermez/zisk?ref=v1.1.0-alpha#9a5a1ac594b9b6e527fc6f54ff4313f75c4acf93",
-            .hash = "N-V-__8AAIkYtQIMQC4kxIrlhpHv17X0EDM5DkUUuiagXTax",
+            .url = "git+https://github.com/0xPolygonHermez/zisk?ref=v1.4.0-alpha#64a1f1664184e76053686745d50c6b9aaa51b034",
+            .hash = "N-V-__8AAEvwMwPXtJw3bXxW61D75FIB9uUtB-6QzaYKaR_2",
         },
         .snappy = .{
             .url = "git+https://github.com/omerfirmak/snappy.zig#39b80a5740babbd6aea1fa322393e9d83ed5d8ad",
@@ -89,6 +89,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "test/node_committed_state.zig",
         "LICENSE-APACHE",
         "LICENSE-MIT",
     },

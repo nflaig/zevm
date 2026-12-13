@@ -8,18 +8,102 @@ const rlp = @import("rlp");
 const lmdbx = @import("lmdbx");
 const trie = @import("../trie/trie.zig");
 
-const StorageTrie = @import("../trie/storage_trie.zig").StorageTrie;
-const AccountTrie = @import("../trie/account_trie.zig").AccountTrie;
-const StorageTrieResolver = @import("trie.zig").StorageTrieResolver;
-const AccountTrieResolver = @import("trie.zig").AccountTrieResolver;
+const branches = @import("branches.zig");
+const FileStorage = @import("file.zig").Storage;
 
 pub const Eth = struct {
     const Self = @This();
 
+    // State readers only hold a KV lease. The node additionally owns the
+    // static headers and can switch to its checkpointed, selected branch.
+    const opts = @import("build_options");
+    const Headers = if (@hasDecl(opts, "state_only") and opts.state_only) void else struct { io: std.Io, allocator: std.mem.Allocator, file_storage: *FileStorage };
+    headers: ?Headers = null,
     kv_store: *kv.Store,
+    shadow_branches: std.atomic.Value(bool) = .init(false),
 
     pub fn init(kv_store: *kv.Store) Self {
         return .{ .kv_store = kv_store };
+    }
+
+    pub fn initWithHeaders(io: std.Io, allocator: std.mem.Allocator, kv_store: *kv.Store, file_storage: *FileStorage) Self {
+        return .{ .headers = .{ .io = io, .allocator = allocator, .file_storage = file_storage }, .kv_store = kv_store };
+    }
+
+    pub fn headerStorage(self: *Self) !*FileStorage {
+        return (self.headers orelse return error.HeaderStorageUnavailable).file_storage;
+    }
+
+    pub fn head(self: *Self) !struct { number: u64, hash: [32]u8 } {
+        const header = try self.headHeader();
+        return .{ .number = header.number, .hash = header.hash() };
+    }
+
+    pub fn headHeader(self: *Self) !types.BlockHeader {
+        if (self.shadow_branches.load(.acquire)) {
+            const txn = try self.kv_store.transaction_ro();
+            defer txn.abort() catch unreachable;
+            return (try branches.state(self.kv_store, txn) orelse return error.StateNotReady).head;
+        }
+        const range = (try self.headerStorage()).ranges[@backingInt(FileStorage.Table.headers)];
+        return (try self.readHeader(range.?.head)).?;
+    }
+
+    pub fn readHeader(self: *Self, number: u64) !?types.BlockHeader {
+        if (self.shadow_branches.load(.acquire)) {
+            const txn = try self.kv_store.transaction_ro();
+            defer txn.abort() catch unreachable;
+            const selected = try branches.state(self.kv_store, txn) orelse return error.StateNotReady;
+            if (number >= selected.base.number) return branches.read(self.kv_store, txn, number);
+        }
+        const storage = self.headers orelse return error.HeaderStorageUnavailable;
+        if (try storage.file_storage.get(storage.io, storage.allocator, .headers, number)) |header_rlp| {
+            defer storage.allocator.free(header_rlp);
+            var header: types.BlockHeader = undefined;
+            _ = try rlp.deserialize(types.BlockHeader, storage.allocator, header_rlp, &header);
+            return header;
+        }
+        return null;
+    }
+
+    pub fn appendHeader(self: *Self, header: *const types.BlockHeader) !void {
+        try self.appendHeaders(&[_]types.BlockHeader{header.*});
+    }
+
+    pub fn appendHeaders(self: *Self, headers: []const types.BlockHeader) !void {
+        const storage = self.headers orelse return error.HeaderStorageUnavailable;
+        const lists = try storage.allocator.alloc(std.array_list.Managed(u8), headers.len);
+        defer storage.allocator.free(lists);
+
+        var initialized: usize = 0;
+        defer for (lists[0..initialized]) |*list| list.deinit();
+
+        const data_list = try storage.allocator.alloc([]const u8, headers.len);
+        defer storage.allocator.free(data_list);
+
+        for (headers, 0..) |header, i| {
+            lists[i] = std.array_list.Managed(u8).init(storage.allocator);
+            initialized = i + 1;
+            _ = try rlp.serialize(types.BlockHeader, storage.allocator, header, &lists[i]);
+            data_list[i] = lists[i].items;
+        }
+
+        try storage.file_storage.putMany(storage.io, storage.allocator, .headers, headers[0].number, data_list);
+    }
+
+    pub const StateHead = struct { number: u64, hash: [32]u8 };
+
+    pub fn readStateHead(self: *Self, txn: kv.Transaction) !?StateHead {
+        const bytes = try self.kv_store.table(txn, null).get("state_head") orelse return null;
+        if (bytes.len != 40) return error.MalformedStateHead;
+        return .{ .number = std.mem.readInt(u64, bytes[0..8], .big), .hash = bytes[8..40].* };
+    }
+
+    pub fn writeStateHead(self: *Self, txn: kv.Transaction, state_head: StateHead) !void {
+        var buf: [40]u8 = undefined;
+        std.mem.writeInt(u64, buf[0..8], state_head.number, .big);
+        buf[8..40].* = state_head.hash;
+        try self.kv_store.table(txn, null).set("state_head", &buf, .Upsert);
     }
 
     pub fn readAccount(self: *Self, txn: kv.Transaction, hash: [32]u8) !?types.Account {
@@ -66,13 +150,10 @@ pub const Eth = struct {
         };
     }
 
-    pub fn writeAccount(self: *Self, allocator: std.mem.Allocator, txn: kv.Transaction, hash: [32]u8, account: types.Account) !void {
+    pub fn writeAccount(self: *Self, txn: kv.Transaction, hash: [32]u8, account: types.Account) !void {
         const table = self.kv_store.table(txn, .accounts);
-
-        var list = std.array_list.Managed(u8).init(allocator);
-        defer list.deinit();
-
-        try rlp.serialize(SlimAccount, allocator, .{
+        var buf: [256]u8 = undefined;
+        try table.set(&hash, try rlp.serializeToSlice(SlimAccount, .{
             .nonce = @intCast(account.nonce),
             .balance = account.balance,
             .root = if (std.mem.eql(u8, &types.empty_root_hash, &account.storage_hash))
@@ -83,9 +164,7 @@ pub const Eth = struct {
                 &[_]u8{}
             else
                 @constCast(&account.code_hash),
-        }, &list);
-
-        try table.set(&hash, list.items, .Upsert);
+        }, &buf), .Upsert);
     }
 
     pub fn writeCode(self: *Self, txn: kv.Transaction, code: []const u8) ![32]u8 {
@@ -313,58 +392,8 @@ pub const Eth = struct {
         return std.mem.eql(u8, res.entry.key, &addr_hash) and try cursor.count() == 1; // a single slot trie
     }
 
-    pub fn openAccountTrie(self: *Self, allocator: std.mem.Allocator, txn: kv.Transaction, root: [32]u8) !AccountTrie {
-        var resolver = try allocator.create(AccountTrieResolver);
-        errdefer allocator.destroy(resolver);
-        resolver.* = try AccountTrieResolver.init(self, txn);
-        return AccountTrie.initFromTrie(trie.Trie.init(allocator)
-            .withRoot(root)
-            .withResolver(resolver.resolver()));
-    }
-
-    pub fn closeAccountTrie(_: *Self, account_trie: *const AccountTrie) void {
-        const resolver: *AccountTrieResolver = @ptrCast(@alignCast(account_trie.inner.resolver.?.ptr));
-        resolver.deinit();
-    }
-
-    pub fn openStorageTrie(
-        self: *Self,
-        allocator: std.mem.Allocator,
-        txn: kv.Transaction,
-        addr_hash: [32]u8,
-        root: [32]u8,
-    ) !StorageTrie {
-        const resolver = try allocator.create(StorageTrieResolver);
-        errdefer allocator.destroy(resolver);
-        resolver.* = try self.openStorageTrieResolver(txn);
-        return self.openStorageTrieWithResolver(allocator, resolver, addr_hash, root);
-    }
-
-    pub fn openStorageTrieResolver(self: *Self, txn: kv.Transaction) !StorageTrieResolver {
-        return StorageTrieResolver.init(self, txn);
-    }
-
-    pub fn openStorageTrieWithResolver(
-        _: *Self,
-        allocator: std.mem.Allocator,
-        resolver: *StorageTrieResolver,
-        addr_hash: [32]u8,
-        root: [32]u8,
-    ) StorageTrie {
-        resolver.account_hash = addr_hash;
-        return StorageTrie.initFromTrie(trie.Trie.init(allocator)
-            .withRoot(root)
-            .withResolver(resolver.resolver()));
-    }
-
-    pub fn closeStorageTrie(_: *Self, storage_trie: *const StorageTrie) void {
-        const resolver: *StorageTrieResolver = @ptrCast(@alignCast(storage_trie.inner.resolver.?.ptr));
-        resolver.deinit();
-    }
-
     pub fn applyBal(
         self: *Self,
-        allocator: std.mem.Allocator,
         txn: kv.Transaction,
         bal: types.HashedBlockAccessLists,
         storage_roots: []const ?[32]u8,
@@ -386,7 +415,7 @@ pub const Eth = struct {
 
             if (account.isEmpty()) {
                 try self.deleteAccount(txn, addr_hash);
-            } else try self.writeAccount(allocator, txn, addr_hash, account);
+            } else try self.writeAccount(txn, addr_hash, account);
         }
     }
 };
@@ -407,6 +436,8 @@ test "empty dir" {
     const size = try tmpdir.dir.realPathFile(std.testing.io, "datadir", &path);
 
     var store = try kv.Store.init(std.testing.allocator, path[0..size]);
+
+    defer store.deinit() catch unreachable;
     var eth = Eth.init(&store);
 
     const txn = try store.transaction_rw();
@@ -442,11 +473,13 @@ test "empty dir" {
     };
 
     for (accs) |acc| {
-        try eth.writeAccount(std.testing.allocator, txn, hash, acc);
+        try eth.writeAccount(txn, hash, acc);
         const read_acc = try eth.readAccount(txn, hash);
         try std.testing.expectEqual(acc, read_acc);
     }
 
     try txn.commit();
-    try std.testing.expect(try eth.readAccount(try store.transaction_ro(), hash) != null);
+    const ro = try store.transaction_ro();
+    defer ro.abort() catch unreachable;
+    try std.testing.expect(try eth.readAccount(ro, hash) != null);
 }

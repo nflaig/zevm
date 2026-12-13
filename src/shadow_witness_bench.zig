@@ -14,7 +14,7 @@ const hex = @import("rpc/hex.zig");
 const trie = @import("trie/trie.zig");
 const AccountTrie = @import("trie/account_trie.zig").AccountTrie;
 const StorageTrie = @import("trie/storage_trie.zig").StorageTrie;
-const genesis = @import("node/blockchain.zig").glamsterdam_devnet8_config.genesis_header;
+const genesis = @import("node/config.zig").glamsterdam_devnet8_config.genesis_header;
 const keccak = @import("evm/crypto/hash.zig").keccak256;
 const scratch_size = 16 << 20;
 const contract: u160 = 0x1001;
@@ -100,7 +100,7 @@ const Fixture = struct {
         for (accounts, &account_keys, &account_values) |account, *key, *value| {
             key.* = account.key;
             value.* = account.value;
-            try eth.writeAccount(alloc, txn, account.key, account.value);
+            try eth.writeAccount(txn, account.key, account.value);
         }
         var ac = try trie.NodeCollector.init(alloc, 16 * 66);
         var at = AccountTrie.init(alloc).withCollector(&ac);

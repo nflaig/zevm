@@ -11,7 +11,7 @@ const snapshots = @import("db/snapshot.zig");
 const branches = @import("db/branches.zig");
 const AccountTrie = @import("trie/account_trie.zig").AccountTrie;
 const NodeCollector = @import("trie/trie.zig").NodeCollector;
-const genesis = @import("node/blockchain.zig").glamsterdam_devnet8_config.genesis_header;
+const genesis = @import("node/config.zig").glamsterdam_devnet8_config.genesis_header;
 
 fn emit(io: std.Io, value: anytype) !void {
     var buffer: [4096]u8 = undefined;
@@ -55,8 +55,9 @@ pub fn main(init: std.process.Init) !void {
         const header = try snapshots.readCheckpoint(&store, txn, a) orelse return error.StateNotReady;
         const selected = try branches.state(&store, txn) orelse return error.StateNotReady;
         if (!std.meta.eql(header.hash(), selected.head.hash())) return error.StateCheckpointBranchMismatch;
-        var trie = try eth.openAccountTrie(a, txn, header.state_root);
-        defer eth.closeAccountTrie(&trie);
+        var trie_resolver = try @import("db/trie.zig").AccountTrieResolver.init(&eth, txn);
+        defer trie_resolver.deinit();
+        var trie = trie_resolver.openTrie(a, header.state_root);
         const proof = try trie.inner.prove(key);
         const encoded = proof.value orelse return error.MissingAccount;
         var account: types.Account = undefined;
@@ -85,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
     header.parent_hash = if (previous) |p| p.hash() else genesis.hash();
     header.state_root = try trie.rootHash();
     try eth.commitAccountTrieNodes(txn, &collector);
-    try eth.writeAccount(a, txn, key, account);
+    try eth.writeAccount(txn, key, account);
     try snapshots.writeCheckpoint(&store, txn, a, header);
     if (previous) |p| try branches.select(&store, txn, a, p, &.{header}) else try branches.initialize(&store, txn, a, header);
     if (before) try pause(init.io, mode);

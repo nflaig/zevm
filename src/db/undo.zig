@@ -96,8 +96,9 @@ fn restore(eth: *Eth, txn: kv.Transaction, a: std.mem.Allocator, current: types.
     if (current.number != record.parent.number + 1 or !std.meta.eql(current.parent_hash, record.parent.hash()) or record.accounts.len > max_accounts)
         return error.InvalidStateHistory;
     var collector = try Collector.init(a, record.accounts.len * 66);
-    var at = (try eth.openAccountTrie(a, txn, current.state_root)).withCollector(&collector);
-    defer eth.closeAccountTrie(&at);
+    var at_resolver = try @import("trie.zig").AccountTrieResolver.init(eth, txn);
+    defer at_resolver.deinit();
+    var at = at_resolver.openTrie(a, current.state_root).withCollector(&collector);
     var slot_count: usize = 0;
     for (record.accounts) |account| {
         if (account.present > 1 or account.slots.len > max_slots - slot_count) return error.InvalidStateHistory;
@@ -111,8 +112,9 @@ fn restore(eth: *Eth, txn: kv.Transaction, a: std.mem.Allocator, current: types.
                 value.* = slot.value;
             }
             var sc = try Collector.init(a, keys.len * 66);
-            var st = (try eth.openStorageTrie(a, txn, account.key, now.storage_hash)).withCollector(&sc);
-            defer eth.closeStorageTrie(&st);
+            var st_resolver = try @import("trie.zig").StorageTrieResolver.init(eth, txn);
+            defer st_resolver.deinit();
+            var st = st_resolver.openTrie(a, account.key, now.storage_hash).withCollector(&sc);
             try st.update(keys, values);
             const expected = if (account.present == 1) account.value.storage_hash else types.empty_root_hash;
             if (!std.meta.eql(try st.rootHash(), expected)) return error.UndoStorageRootMismatch;
@@ -120,7 +122,7 @@ fn restore(eth: *Eth, txn: kv.Transaction, a: std.mem.Allocator, current: types.
             for (keys, values) |key, value| try eth.writeStorage(txn, account.key, key, value);
         } else if (account.present == 1 and !std.meta.eql(now.storage_hash, account.value.storage_hash)) return error.UndoStorageRootMismatch;
         try at.updateUnsorted(&.{account.key}, &.{if (account.present == 1) account.value else null});
-        if (account.present == 1) try eth.writeAccount(a, txn, account.key, account.value) else try eth.deleteAccount(txn, account.key);
+        if (account.present == 1) try eth.writeAccount(txn, account.key, account.value) else try eth.deleteAccount(txn, account.key);
     }
     if (!std.meta.eql(try at.rootHash(), record.parent.state_root)) return error.UndoStateRootMismatch;
     try eth.commitAccountTrieNodes(txn, &collector);
