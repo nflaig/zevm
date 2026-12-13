@@ -14,6 +14,7 @@ const bootnodes = @import("devp2p/bootnodes.zig");
 pub const node_view = @import("node/view.zig"); // for the committed_state module
 
 const EthDb = @import("db/eth.zig").Eth;
+const PeerCache = @import("devp2p/peer_cache.zig").Cache;
 const Dialer = @import("devp2p/dialer.zig").Dialer;
 const SlabAllocator = @import("devp2p/allocator.zig").SlabAllocator;
 const Record = @import("devp2p/enr.zig").Record;
@@ -73,6 +74,7 @@ const params = clap.parseParamsComptime(
     \\    --authrpc-jwtsecret <str> Path to the hex-encoded JWT secret; created if missing (default: <datadir>/jwt.hex).
     \\    --metrics-addr <str>  Prometheus metrics HTTP listening address (default: 127.0.0.1).
     \\    --metrics-port <u16>  Prometheus metrics HTTP listening port (default: 6060).
+    \\    --peer-cache          Reuse recent outbound signed peers in datadir (requires --shadow-state).
     \\    --shadow-state        Enable exact-parent state witness qualification.
     \\    --shadow-state-max-db-gib <str> Explicit shadow MDBX cap in GiB (1..256; default 16; requires --shadow-state).
     \\    --shadow-beacon-url <str> Follow a trusted local post-Gloas beacon node (requires --shadow-state).
@@ -102,6 +104,7 @@ const Options = struct {
     authrpc_addr: std.Io.net.IpAddress,
     authrpc_jwtsecret: ?[]const u8,
     metrics_addr: std.Io.net.IpAddress,
+    peer_cache: bool,
     shadow_state: bool,
     shadow_database_limit: isize,
     shadow_beacon_url: ?[]const u8,
@@ -140,6 +143,8 @@ const Options = struct {
         const shadow_database_limit = try shadow_limits.parseDatabaseLimit(res.args.@"shadow-state" != 0, res.args.@"shadow-state-max-db-gib");
         if (res.args.@"shadow-beacon-url" != null and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
+        if (res.args.@"peer-cache" != 0 and res.args.@"shadow-state" == 0)
+            return error.ShadowStateRequired;
         if (res.args.@"public-intake-observer" != 0 and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
         const native_builder = res.args.@"native-builder" != 0;
@@ -162,6 +167,7 @@ const Options = struct {
             .builder_blobs = res.args.@"native-builder-blobs" != 0,
             .builder_output_dir = res.args.@"native-builder-output-dir",
             .builder_every_slots = every_slots,
+            .peer_cache = res.args.@"peer-cache" != 0,
             .shadow_state = res.args.@"shadow-state" != 0,
             .shadow_database_limit = shadow_database_limit,
             .shadow_beacon_url = res.args.@"shadow-beacon-url",
@@ -332,11 +338,23 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     ethproto.server = &rlpx_server;
     snapproto.server = &rlpx_server;
 
+    var cache: PeerCache = .{ .io = init.io, .dir = datadir, .genesis = genesis_hash };
+    if (opts.peer_cache) rlpx_server.peer_cache = &cache;
+
     var rlpx_thread = try init.io.concurrent(rlpx.Server.run, .{&rlpx_server});
     defer rlpx_thread.cancel(init.io) catch {};
 
     var dialer = Dialer.init(&rlpx_server, &id_filter, &eth_db);
     defer dialer.deinit(init.io);
+    var cache_task: ?std.Io.Future(void) = null;
+    defer if (cache_task) |*task| task.cancel(init.io);
+    if (opts.peer_cache) {
+        cache.load() catch |err| std.log.warn("peer cache ignored: {s}", .{@errorName(err)});
+        for (cache.seeds.entries[0..cache.seeds.count]) |*seed|
+            dialer.dial(init.io, seed.record, seed.raw.slice(), true);
+        std.log.info("peer_cache loaded={d}", .{cache.seeds.count});
+        cache_task = init.io.concurrent(PeerCache.run, .{&cache}) catch null;
+    }
 
     var server = try discv5.Server.init(
         slabs.allocator(),
@@ -359,6 +377,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
         &snapproto,
     );
 
+    downloader.peer_cache = rlpx_server.peer_cache;
     var snapshots: Snapshots = .{ .io = init.io, .store = &store };
     defer snapshots.deinit();
     var builder: ?*Builder = null;

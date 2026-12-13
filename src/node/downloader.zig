@@ -66,6 +66,7 @@ pub const Downloader = struct {
     allocator: std.mem.Allocator,
     cfg: *const @import("config.zig").Config,
     eth_db: *EthDb,
+    peer_cache: ?*@import("../devp2p/peer_cache.zig").Cache = null,
     shadow_snapshots: ?*@import("../db/snapshot.zig").Snapshots = null,
     public_intake: ?*PublicIntake = null,
     pending_bootstrap: ?types.BlockHeader = null,
@@ -324,7 +325,7 @@ pub const Downloader = struct {
             if (connection.offset == 0 or connection.epoch != peer.peer_epoch) return false;
             if (received.msg == .status) {
                 const head = try self.eth_db.headHeader();
-                if (!validHoodiStatus(self.cfg.*, received.msg.status, head.number, head.timestamp)) {
+                if (!compatibleStatus(self.cfg.*, received.msg.status, head.number, head.timestamp)) {
                     if (self.peer_ranges[peer.peer_index]) |range| {
                         if (range.id.peer_epoch == peer.peer_epoch) self.peer_ranges[peer.peer_index] = null;
                     }
@@ -349,6 +350,12 @@ pub const Downloader = struct {
         var matched: ?*Request(eth.Message) = null;
         switch (received.msg) {
             .status => |status| {
+                if (self.peer_cache) |cache| {
+                    if (self.eth_db.headHeader()) |head| {
+                        if (compatibleStatus(self.cfg.*, status, head.number, head.timestamp))
+                            cache.confirmed(peer.peer_index, peer.peer_epoch);
+                    } else |_| {}
+                }
                 if (self.shadow_snapshots != null and self.consensus_updates == null) _ = try self.setTarget(status.latest_block, status.latest_block_hash);
                 self.peer_ranges[peer.peer_index] = .{ .id = peer, .range = .{
                     .earliest_block = status.earliest_block,
@@ -3049,7 +3056,7 @@ fn hoodiPreforkHeader(header: types.BlockHeader) bool {
         header.block_access_list_hash == null and header.slot_number == null;
 }
 
-fn validHoodiStatus(cfg: @import("config.zig").Config, status: eth.Status, head: u64, time: u64) bool {
+fn compatibleStatus(cfg: @import("config.zig").Config, status: eth.Status, head: u64, time: u64) bool {
     if (status.protocol_version != 71 or status.network_id != cfg.chain_id or
         !std.meta.eql(status.genesis, cfg.genesis_header.hash())) return false;
     const filter = forks.IdFilter.init(status.genesis, &cfg.fork_schedule);

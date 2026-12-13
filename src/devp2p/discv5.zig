@@ -432,7 +432,7 @@ pub const Server = struct {
             if (next.walk or (next.record.udpAddr() != null and self.bootstrap.take(now_ms, connections)))
                 self.findNodes(next.record) catch {};
             if (next.record.eth != null and next.record.tcpAddr() != null)
-                self.dialer.dial(self.io, next.record);
+                self.dialer.dial(self.io, next.record, rec.value, false);
         }
         return null;
     }

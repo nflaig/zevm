@@ -25,7 +25,6 @@ const max_inflight_writes_per_peer = 24;
 
 const log = std.log.scoped(.rlpx);
 
-
 const DisconnectReason = enum(u8) {
     requested = 0x00,
     tcp_error = 0x01,
@@ -170,6 +169,7 @@ pub const Server = struct {
         disconnects: std.atomic.Value(u64) = .init(0),
     };
 
+    peer_cache: ?*@import("peer_cache.zig").Cache = null,
     allocator: std.mem.Allocator,
     io: std.Io,
 
@@ -334,7 +334,7 @@ pub const Server = struct {
         self.metrics.connections.incr();
     }
 
-    pub fn dial(self: *Self, record: enr.Record) !void {
+    pub fn dial(self: *Self, record: enr.Record, signed: ?@import("peer_cache.zig").Signed) !void {
         const remote_addr = record.tcpAddr().?;
         log.debug("dialing peer {any}", .{record.tcpAddr()});
         _ = self.stats.dials.fetchAdd(1, .monotonic);
@@ -354,6 +354,12 @@ pub const Server = struct {
 
         slot.peer = try .init(self.allocator, stream, self);
         slot.peer.record = record;
+        if (self.peer_cache) |cache| {
+            if (signed) |raw| {
+                const id = self.peerId(&slot.peer);
+                cache.connected(id.peer_index, id.peer_epoch, raw);
+            }
+        }
         slot.peer.status = .{ .dialed = {} };
         slot.status.store(.Ready, .release); // todo: notify main worker
         self.metrics.connections.incr();
@@ -620,6 +626,10 @@ pub const Server = struct {
     }
 
     fn clearSlot(self: *Self, slot: *PeerSlot) void {
+        if (self.peer_cache) |cache| {
+            const id = self.peerId(&slot.peer);
+            cache.disconnected(id.peer_index, id.peer_epoch);
+        }
         self.metrics.connections.incrBy(-1);
         if (slot.peer.status == .active) {
             self.metrics.peers.incrBy(-1);
