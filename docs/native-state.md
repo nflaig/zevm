@@ -37,8 +37,9 @@ at most 64 nibbles and batches at most 16 nodes.
 The traversal cache is explicitly disabled by default. Enable it on a lease
 with `try lease.enableNodeCache(allocator, .{})`; that allocator must outlive the
 lease. The default permits 4,096 path entries and 4 MiB of retained RLP. Hard
-limits are 32,768 entries and 16 MiB of RLP per lease. Metadata is separately
-bounded by the reserved hash-table capacity; `nodeCacheStats()` reports both
+limits are 49,152 entries and 16 MiB of RLP per lease. With Zig 0.17, both
+32,768 and 49,152 entries reserve 65,536 hash-table buckets. The RLP budget
+applies independently of the metadata allocation. `nodeCacheStats()` reports both
 the occupied entries and reserved entry capacity, plus retained RLP bytes.
 
 Entries authorize an exact `(owner, nibble path, expected hash)` within that
