@@ -172,7 +172,9 @@ fn runEngineTest(io: std.Io, gpa: std.mem.Allocator, test_case: *const EngineTes
     var fs = try zevm.db.File.init(io, arena.allocator(), static_path);
     defer fs.deinit(io, arena.allocator()) catch |e| std.log.err("closing file storage failed: {}", .{e});
 
-    var store = try zevm.db.kv.Store.init(arena.allocator(), mdbx_path);
+    // Each case creates a fresh temporary database. The node's 16 GiB growth
+    // step can allocate that much for every case on non-sparse filesystems.
+    var store = try zevm.db.kv.Store.initBounded(arena.allocator(), mdbx_path, 1 << 30, 1 << 20);
     defer store.deinit() catch |e| std.log.err("closing mdbx failed: {}", .{e});
     var eth_db = zevm.db.Eth.initWithHeaders(io, arena.allocator(), &store, &fs);
 
