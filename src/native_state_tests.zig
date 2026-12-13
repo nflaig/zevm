@@ -9,7 +9,7 @@ const snapshot = @import("db/snapshot.zig");
 const trie = @import("trie/trie.zig");
 const AccountTrie = @import("trie/account_trie.zig").AccountTrie;
 const StorageTrie = @import("trie/storage_trie.zig").StorageTrie;
-const genesis = @import("node/blockchain.zig").glamsterdam_devnet8_config.genesis_header;
+const genesis = @import("node/config.zig").glamsterdam_devnet8_config.genesis_header;
 const a = std.testing.allocator;
 const io = std.testing.io;
 const address: u160 = 0x1234;
@@ -94,7 +94,7 @@ const Fixture = struct {
         if (previous) |prev| header.parent_hash = prev.hash();
         header.state_root = try accounts.rootHash();
         try eth.commitAccountTrieNodes(txn, &account_nodes);
-        try eth.writeAccount(alloc, txn, key, account);
+        try eth.writeAccount(txn, key, account);
         try snapshot.writeCheckpoint(&self.store, txn, alloc, header);
         var encoded = std.array_list.Managed(u8).init(alloc);
         try rlp.serialize(types.BlockHeader, alloc, header, &encoded);
@@ -306,7 +306,7 @@ test "native reconstructed flat leaves still authenticate against exact parent r
     const corrupt_account = try f.store.transaction_rw();
     try f.store.table(corrupt_account, .account_trie).drop(false);
     account.balance = 999;
-    try eth.writeAccount(alloc, corrupt_account, types.keccakOfU160(address), account);
+    try eth.writeAccount(corrupt_account, types.keccakOfU160(address), account);
     try corrupt_account.commit();
     try views.publish(a);
     var bad_account = try reader.acquire(parent(header));

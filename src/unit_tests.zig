@@ -8,6 +8,7 @@ comptime {
     _ = @import("evm/evm.zig");
     _ = @import("forks.zig");
     _ = @import("shadow_limits.zig");
+    _ = @import("devp2p/peer_cache.zig");
     _ = @import("free_list.zig");
     _ = @import("trie/trie.zig");
     _ = @import("trie/range_proof.zig");
@@ -22,7 +23,7 @@ comptime {
     _ = @import("db/eth.zig");
     _ = @import("db/snapshot.zig");
     _ = @import("rpc/shadow.zig");
-    _ = @import("node/blockchain.zig");
+    _ = @import("node/config.zig");
     _ = @import("node/downloader.zig");
     _ = @import("node/public_intake.zig");
     _ = @import("node/public_intake_peer.zig");

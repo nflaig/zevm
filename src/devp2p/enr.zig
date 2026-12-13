@@ -186,6 +186,18 @@ pub fn encode(
     udp: ?u16,
     tcp: ?u16,
 ) ![]u8 {
+    return encodeWithFork(buf, static_key, seq, ip4, udp, tcp, null);
+}
+
+pub fn encodeWithFork(
+    buf: *[max_record_len]u8,
+    static_key: [32]u8,
+    seq: u64,
+    ip4: ?[4]u8,
+    udp: ?u16,
+    tcp: ?u16,
+    fork: ?ForkId,
+) ![]u8 {
     var scratch: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const alloc = fba.allocator();
@@ -196,6 +208,10 @@ pub fn encode(
 
     var elems = std.array_list.Managed(rlp.RawValue).init(alloc);
     try elems.append(.{ .value = try rlpItem(alloc, u64, seq) });
+    if (fork) |id| {
+        try elems.append(.{ .value = try rlpItem(alloc, []const u8, "eth") });
+        try elems.append(.{ .value = try rlpItem(alloc, []const ForkId, &.{id}) });
+    }
     try elems.append(.{ .value = try rlpItem(alloc, []const u8, "id") });
     try elems.append(.{ .value = try rlpItem(alloc, []const u8, "v4") });
     if (ip4) |ip| {

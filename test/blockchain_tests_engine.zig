@@ -126,7 +126,6 @@ fn newPayload(
     for (params.execution_requests, requests) |src, *dst| dst.* = src.bytes;
 
     return eng.newPayload(
-        arena,
         &payload,
         versioned_hashes,
         params.parent_beacon_block_root.bytes,
@@ -145,8 +144,8 @@ fn rpcErrorCode(err: anyerror) i32 {
     };
 }
 
-fn expectForkchoiceValid(eng: *engine.Engine, allocator: std.mem.Allocator, head: [32]u8) !void {
-    const resp = try eng.forkchoiceUpdated(allocator, .{
+fn expectForkchoiceValid(eng: *engine.Engine, head: [32]u8) !void {
+    const resp = try eng.forkchoiceUpdated(.{
         .head_block_hash = head,
         .safe_block_hash = @splat(0),
         .finalized_block_hash = @splat(0),
@@ -155,28 +154,59 @@ fn expectForkchoiceValid(eng: *engine.Engine, allocator: std.mem.Allocator, head
 }
 
 // Follows the hive EEST engine simulator (consume/simulators/simulator_logic/test_via_engine.py).
-fn runEngineTest(gpa: std.mem.Allocator, test_case: *const EngineTest) !void {
-    var committed = try utils.buildCommittedState(gpa, test_case.pre);
-    defer committed.deinit();
-
+fn runEngineTest(io: std.Io, gpa: std.mem.Allocator, test_case: *const EngineTest) !void {
     const genesis = try test_case.genesisBlockHeader.toHeader();
     if (!std.mem.eql(u8, &genesis.hash(), &test_case.genesisBlockHeader.hash.bytes)) {
         return error.GenesisHashMismatch;
     }
 
-    var eng: engine.Engine = .{};
-
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
 
+    var tmpdir = std.testing.tmpDir(.{});
+    defer tmpdir.cleanup();
+
+    const static_path = try openDataSubdir(io, arena.allocator(), tmpdir.dir, "static");
+    const mdbx_path = try openDataSubdir(io, arena.allocator(), tmpdir.dir, "mdbx");
+
+    var fs = try zevm.db.File.init(io, arena.allocator(), static_path);
+    defer fs.deinit(io, arena.allocator()) catch |e| std.log.err("closing file storage failed: {}", .{e});
+
+    // Each case creates a fresh temporary database. The node's 16 GiB growth
+    // step can allocate that much for every case on non-sparse filesystems.
+    var store = try zevm.db.kv.Store.initBounded(arena.allocator(), mdbx_path, 1 << 30, 1 << 20);
+    defer store.deinit() catch |e| std.log.err("closing mdbx failed: {}", .{e});
+    var eth_db = zevm.db.Eth.initWithHeaders(io, arena.allocator(), &store, &fs);
+
+    try seedPreState(&eth_db, arena.allocator(), test_case.pre, &genesis);
+
+    var cfg: zevm.node_config.Config = .{
+        .chain_id = test_case.config.chainid.value,
+        .genesis_header = genesis,
+        .fork_schedule = .{ .inner = @splat(null) },
+    };
+    const fork = std.meta.stringToEnum(zevm.Fork, test_case.network) orelse return error.UnknownNetwork;
+    cfg.fork_schedule.inner[@backingInt(fork)] = 0;
+
+    // dummy downloader, its main loop never runs
+    var ethproto = try zevm.devp2p.eth.Provider.init(arena.allocator());
+    var snapproto = try zevm.devp2p.snap.Provider.init(arena.allocator());
+    var downloader = try zevm.Downloader.init(io, arena.allocator(), &cfg, &eth_db, &ethproto, &snapproto);
+
+    var eng: engine.Engine = try .init(io, arena.allocator(), &cfg, &eth_db, &downloader);
+    defer eng.deinit();
+
     // Initial forkchoice update to genesis to establish the chain head.
-    try expectForkchoiceValid(&eng, arena.allocator(), test_case.genesisBlockHeader.hash.bytes);
+    try expectForkchoiceValid(&eng, test_case.genesisBlockHeader.hash.bytes);
+
+    var payload_arena = std.heap.ArenaAllocator.init(gpa);
+    defer payload_arena.deinit();
 
     for (test_case.engineNewPayloads) |*entry| {
-        _ = arena.reset(.retain_capacity);
+        _ = payload_arena.reset(.retain_capacity);
         const valid = entry.validationError == null;
 
-        if (newPayload(&eng, arena.allocator(), &entry.params)) |resp| {
+        if (newPayload(&eng, payload_arena.allocator(), &entry.params)) |resp| {
             const expected_status: engine.PayloadStatus.Status = if (valid) .valid else .invalid;
             if (resp.status != expected_status) return error.UnexpectedPayloadStatus;
             if (entry.errorCode != null) return error.ExpectedErrorCode;
@@ -190,8 +220,68 @@ fn runEngineTest(gpa: std.mem.Allocator, test_case: *const EngineTest) !void {
         }
 
         // For valid payloads, advance the chain head.
-        if (valid) try expectForkchoiceValid(&eng, arena.allocator(), entry.params.payload.blockHash.bytes);
+        if (valid) try expectForkchoiceValid(&eng, entry.params.payload.blockHash.bytes);
     }
+}
+
+// Writes the pre-state into the flat account, storage and code tables along with its trie nodes,
+// and the genesis header, so the node state and the trie resolvers can read them.
+fn seedPreState(
+    eth_db: *zevm.db.Eth,
+    arena: std.mem.Allocator,
+    pre: std.json.ArrayHashMap(utils.AccountState),
+    genesis: *const types.BlockHeader,
+) !void {
+    const txn = try eth_db.kv_store.transaction_rw();
+    errdefer txn.abort() catch {};
+
+    const account_hashes = try arena.alloc([32]u8, pre.map.count());
+    const accounts = try arena.alloc(?types.Account, pre.map.count());
+    for (pre.map.keys(), pre.map.values(), account_hashes, accounts) |addr_str, account, *addr_hash, *acc| {
+        addr_hash.* = types.keccakOfU160(try utils.parseHex(u160, addr_str));
+
+        var slot_hashes: std.ArrayList([32]u8) = .empty;
+        var values: std.ArrayList(u256) = .empty;
+        for (account.storage.map.keys(), account.storage.map.values()) |slot_str, value| {
+            if (value.value == 0) continue;
+            const slot_hash = types.keccakOfU256(try utils.parseHex(u256, slot_str));
+            try eth_db.writeStorage(txn, addr_hash.*, slot_hash, value.value);
+            try slot_hashes.append(arena, slot_hash);
+            try values.append(arena, value.value);
+        }
+
+        var storage_hash = types.empty_root_hash;
+        if (slot_hashes.items.len > 0) {
+            types.sortPairsByHash(u256, slot_hashes.items, values.items);
+            var collector = try zevm.trie.NodeCollector.init(arena, slot_hashes.items.len * 66);
+            var storage_trie = zevm.StorageTrie.init(arena).withCollector(&collector);
+            try storage_trie.update(slot_hashes.items, values.items);
+            storage_hash = try storage_trie.rootHash();
+            try eth_db.commitStorageTrieNodes(txn, addr_hash.*, &collector);
+        }
+
+        const code_hash = if (account.code.value.len > 0) try eth_db.writeCode(txn, account.code.value) else types.empty_code_hash;
+        acc.* = .{
+            .nonce = account.nonce.value,
+            .balance = account.balance.value,
+            .code_hash = code_hash,
+            .storage_hash = storage_hash,
+        };
+        try eth_db.writeAccount(txn, addr_hash.*, acc.*.?);
+    }
+
+    if (accounts.len > 0) {
+        types.sortPairsByHash(?types.Account, account_hashes, accounts);
+        var collector = try zevm.trie.NodeCollector.init(arena, accounts.len * 66);
+        var account_trie = zevm.AccountTrie.init(arena).withCollector(&collector);
+        try account_trie.update(account_hashes, accounts);
+        if (!std.meta.eql(try account_trie.rootHash(), genesis.state_root)) return error.PreStateRootMismatch;
+        try eth_db.commitAccountTrieNodes(txn, &collector);
+    }
+    try eth_db.writeStateHead(txn, .{ .number = genesis.number, .hash = genesis.hash() });
+    try txn.commit();
+
+    try eth_db.appendHeader(genesis);
 }
 
 fn fileWorker(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, fork: []const u8, any_failed: *std.atomic.Value(bool)) void {
@@ -223,7 +313,7 @@ fn runEngineTestFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, 
             continue;
         }
 
-        runEngineTest(allocator, &test_case) catch |err| {
+        runEngineTest(io, allocator, &test_case) catch |err| {
             std.debug.print("{s}: FAIL: {}\n", .{ name, err });
             any_failed = true;
         };
@@ -277,4 +367,12 @@ test "blockchain engine tests" {
     try pool.await(io);
 
     if (any_failed.load(.acquire)) return error.EngineTestFailed;
+}
+
+fn openDataSubdir(io: std.Io, allocator: std.mem.Allocator, datadir: std.Io.Dir, sub_path: []const u8) ![]const u8 {
+    var dir = try datadir.createDirPathOpen(io, sub_path, .{});
+    defer dir.close(io);
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try dir.realPath(io, &path);
+    return allocator.dupe(u8, path[0..len]);
 }

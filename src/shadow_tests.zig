@@ -10,7 +10,7 @@ const Shadow = @import("rpc/shadow.zig").Shadow;
 const AccountTrie = @import("trie/account_trie.zig").AccountTrie;
 const StorageTrie = @import("trie/storage_trie.zig").StorageTrie;
 const NodeCollector = @import("trie/trie.zig").NodeCollector;
-const genesis = @import("node/blockchain.zig").glamsterdam_devnet8_config.genesis_header;
+const genesis = @import("node/config.zig").glamsterdam_devnet8_config.genesis_header;
 const a = std.testing.allocator;
 const undo = @import("db/undo.zig");
 const branches = @import("db/branches.zig");
@@ -372,7 +372,7 @@ const Fixture = struct {
         if (previous) |parent_header| header.parent_hash = parent_header.hash();
         header.state_root = try at.rootHash();
         try eth.commitAccountTrieNodes(txn, &ac);
-        try eth.writeAccount(alloc, txn, addr_hash, account);
+        try eth.writeAccount(txn, addr_hash, account);
         if (checkpoint) try snapshots.writeCheckpoint(&self.store, txn, alloc, header);
         if (record) |r| try undo.save(&self.store, txn, alloc, header, r);
         if (previous) |p| try branches.select(&self.store, txn, alloc, p, &.{header});
@@ -927,7 +927,7 @@ test "shadow authenticates flat leaves and code instead of trusting checkpoint l
     const key = types.keccakOfU160(std.mem.readInt(u160, &queries[0].address.bytes, .big));
     var account = (try eth.readAccount(txn, key)).?;
     account.balance = 43;
-    try eth.writeAccount(a, txn, key, account);
+    try eth.writeAccount(txn, key, account);
     try txn.commit();
     var views: snapshots.Snapshots = .{ .io = std.testing.io, .store = &f.store };
     defer views.deinit();

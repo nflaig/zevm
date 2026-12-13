@@ -98,16 +98,18 @@ pub const Shadow = struct {
         defer view.deinit();
         const out = try allocator.alloc(hex.Bytes, queries.len);
         for (queries, out) |query, *entry| {
-            var at = try self.eth.openAccountTrie(allocator, view.txn, view.header.state_root);
-            defer self.eth.closeAccountTrie(&at);
+            var at_resolver = try @import("../db/trie.zig").AccountTrieResolver.init(self.eth, view.txn);
+            defer at_resolver.deinit();
+            var at = at_resolver.openTrie(allocator, view.header.state_root);
             if (query.owner) |owner| {
                 const key = types.keccakOfU160(std.mem.readInt(u160, &owner.bytes, .big));
                 const proof = try at.inner.prove(key);
                 const encoded = proof.value orelse return error.StateAccountUnavailable;
                 var account: types.Account = undefined;
                 if (try rlp.deserialize(types.Account, allocator, encoded, &account) != encoded.len) return error.MalformedAccount;
-                var st = try self.eth.openStorageTrie(allocator, view.txn, key, account.storage_hash);
-                defer self.eth.closeStorageTrie(&st);
+                var st_resolver = try @import("../db/trie.zig").StorageTrieResolver.init(self.eth, view.txn);
+                defer st_resolver.deinit();
+                var st = st_resolver.openTrie(allocator, key, account.storage_hash);
                 entry.* = .{ .bytes = try st.inner.nodeAtPath(query.path.bytes, query.expectedHash.bytes) };
             } else entry.* = .{ .bytes = try at.inner.nodeAtPath(query.path.bytes, query.expectedHash.bytes) };
         }
@@ -181,8 +183,9 @@ pub const Shadow = struct {
         for (queries, accounts) |query, *out| {
             const addr = std.mem.readInt(u160, &query.address.bytes, .big);
             const addr_hash = types.keccakOfU160(addr);
-            var at = try self.eth.openAccountTrie(allocator, view.txn, view.header.state_root);
-            defer self.eth.closeAccountTrie(&at);
+            var at_resolver = try @import("../db/trie.zig").AccountTrieResolver.init(self.eth, view.txn);
+            defer at_resolver.deinit();
+            var at = at_resolver.openTrie(allocator, view.header.state_root);
             const proof = try at.inner.prove(addr_hash);
             var account = types.EmptyAccount;
             if (proof.value) |encoded| {
@@ -190,8 +193,9 @@ pub const Shadow = struct {
             }
             const storage = try allocator.alloc(StorageProof, query.storageKeys.len);
             for (query.storageKeys, storage) |key, *entry| {
-                var st = try self.eth.openStorageTrie(allocator, view.txn, addr_hash, account.storage_hash);
-                defer self.eth.closeStorageTrie(&st);
+                var st_resolver = try @import("../db/trie.zig").StorageTrieResolver.init(self.eth, view.txn);
+                defer st_resolver.deinit();
+                var st = st_resolver.openTrie(allocator, addr_hash, account.storage_hash);
                 const sp = try st.inner.prove(types.keccakOfU256(key.number));
                 var value: u256 = 0;
                 if (sp.value) |encoded| {

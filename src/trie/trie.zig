@@ -18,7 +18,7 @@ pub const Node = union(enum) {
 
     pub const Branch = struct {
         children: [16]?*Node = @splat(null),
-        hash: ?*[32]u8 = null,
+        hash: ?[32]u8 = null,
         frame: u32 = no_frame,
 
         pub fn init() Node {
@@ -29,7 +29,7 @@ pub const Node = union(enum) {
         key: [65]u8,
         key_len: u8,
         child: *Node,
-        hash: ?*[32]u8 = null,
+        hash: ?[32]u8 = null,
         frame: u32 = no_frame,
 
         pub fn init(key: []const u8, child: *Node) Node {
@@ -46,7 +46,7 @@ pub const Node = union(enum) {
         key: [65]u8,
         key_len: u8,
         val: []const u8,
-        hash: ?*[32]u8 = null,
+        hash: ?[32]u8 = null,
 
         pub fn init(key: []const u8, val: []const u8) Node {
             var n = Node{ .leaf = .{
@@ -375,31 +375,33 @@ pub const Trie = struct {
         std.debug.assert(keys.len == values.len);
         std.debug.assert(self.stack == null); // stack tries only take updateNoDeletions
 
-        self.skipped_deletions = false;
-        defer self.skip = .none;
-        self.skip = .deletions;
-        try self.updatePass(keys, values);
-        if (!self.skipped_deletions) return;
-        self.skip = .writes;
-        try self.updatePass(keys, values);
+        var path_buf: [64]u8 = undefined;
+        try self.updateAt(&self.root, .{ .buf = &path_buf, .len = 0 }, keys, values);
     }
 
     pub fn updateNoDeletions(self: *Self, keys: []const [32]u8, values: [][]const u8) !void {
         std.debug.assert(keys.len != 0);
         std.debug.assert(keys.len == values.len);
-        return self.updatePass(keys, values);
+        var path_buf: [64]u8 = undefined;
+        return self.updatePass(&self.root, .{ .buf = &path_buf, .len = 0 }, keys, values);
     }
 
-    fn updatePass(self: *Self, keys: []const [32]u8, values: [][]const u8) !void {
+    fn updateAt(self: *Self, node: *Node, path: Path, keys: []const [32]u8, values: [][]const u8) !void {
+        self.skipped_deletions = false;
+        defer self.skip = .none;
+        self.skip = .deletions;
+        try self.updatePass(node, path, keys, values);
+        if (!self.skipped_deletions) return;
+        self.skip = .writes;
+        try self.updatePass(node, path, keys, values);
+    }
+
+    fn updatePass(self: *Self, node: *Node, path: Path, keys: []const [32]u8, values: [][]const u8) !void {
         var key_buf: [64]u8 = undefined;
         const key_nibbles = writeHexKey(&keys[0], &key_buf);
-        var path_buf: [64]u8 = undefined;
         var remaining_keys: []const [32]u8 = keys[1..];
         var remaining_values = values[1..];
-        try self.insert(&self.root, key_nibbles, .{
-            .buf = &path_buf,
-            .len = 0,
-        }, values[0], &key_buf, &remaining_keys, &remaining_values);
+        try self.insert(node, key_nibbles[path.len..], path, values[0], &key_buf, &remaining_keys, &remaining_values);
     }
 
     pub fn put(self: *Self, key_bytes: []const u8, value: []const u8) !void {
@@ -413,8 +415,10 @@ pub const Trie = struct {
 
     pub fn rootHash(self: *Self) ![32]u8 {
         var path_buf: [64]u8 = undefined;
-        try self.hash(&self.root, .{ .buf = &path_buf, .len = 0 });
-        return self.root.hashed.data;
+        return (try self.hash(
+            &self.root,
+            .{ .buf = &path_buf, .len = 0 },
+        )).data;
     }
 
     fn insert(
@@ -442,16 +446,14 @@ pub const Trie = struct {
             .branch => |*branch| {
                 const idx = key[0];
 
-                // Hash the nearest non-hashed elder sibling.
+                // Hash the nearest elder sibling early.
                 // Skipped for deletions: the branch may collapse, requiring the
-                // sibling's key — which is lost once hashed.
+                // sibling's key - which a stack trie loses once hashed.
                 if (value.len != 0 and idx > 0) {
                     var i: usize = idx - 1;
                     while (true) : (i -= 1) {
                         if (branch.children[i]) |child| {
-                            if (child.* != .hashed) {
-                                try self.hash(child, path.append(@intCast(i)));
-                            }
+                            _ = try self.hash(child, path.append(@intCast(i)));
                             break;
                         }
                         if (i == 0) break;
@@ -468,7 +470,7 @@ pub const Trie = struct {
                         try self.collapseBranch(node, branch, path);
                     }
                 }
-                branch.hash = null;
+                if (node.* == .branch) node.branch.hash = null;
             },
             .ext => |*ext| {
                 const diff_idx = getDiffIndex(ext.key[0..ext.key_len], key);
@@ -511,13 +513,13 @@ pub const Trie = struct {
                         // hashed before being allocated, so its child's frame is freed first.
                         var remainder = Node.Extension.init(ext.key[diff_idx + 1 .. ext.key_len], ext.child);
                         remainder.ext.frame = ext.frame;
-                        if (orig_idx < new_idx) try self.hash(&remainder, path.appendSlice(ext.key[0 .. diff_idx + 1]));
+                        if (orig_idx < new_idx) _ = try self.hash(&remainder, path.appendSlice(ext.key[0 .. diff_idx + 1]));
                         n = try self.createNode();
                         n.* = remainder;
                     } else {
                         // Break at the last byte: reuse child directly.
                         n = ext.child;
-                        if (orig_idx < new_idx) try self.hash(n, path.appendSlice(ext.key[0..ext.key_len]));
+                        if (orig_idx < new_idx) _ = try self.hash(n, path.appendSlice(ext.key[0..ext.key_len]));
                     }
 
                     // Create the branch that represents the divergence point.
@@ -577,7 +579,7 @@ pub const Trie = struct {
                     // the value is already owned by the trie, no need to copy it again
                     p.children[orig_idx] = try self.createNode();
                     p.children[orig_idx].?.* = Node.Leaf.init(leaf.key[diff_idx + 1 .. leaf.key_len], leaf.val);
-                    if (orig_idx < new_idx) try self.hash(p.children[orig_idx].?, path.appendSlice(leaf.key[0 .. diff_idx + 1]));
+                    if (orig_idx < new_idx) _ = try self.hash(p.children[orig_idx].?, path.appendSlice(leaf.key[0 .. diff_idx + 1]));
 
                     // Insert the new value.
                     p.children[new_idx] = try self.createLeaf(key[diff_idx + 1 ..], value);
@@ -687,7 +689,7 @@ pub const Trie = struct {
     // Reports a branch or extension that no longer exists at `path` as an empty blob.
     fn collectRemoved(self: *Self, path: Path) !void {
         if (self.node_collector) |collector|
-            try collector.collect(try collector.allocator.dupe(u8, path.slice()), &.{});
+            try collector.collect(empty_root_hash, try collector.allocator.dupe(u8, path.slice()), &.{});
     }
 
     // Wrapper for child node values in RLP encoding. Hashed children (32 bytes)
@@ -706,8 +708,8 @@ pub const Trie = struct {
         }
     };
 
-    fn hash(self: *Self, node: *Node, path: Path) !void {
-        if (self.skip == .deletions) return;
+    fn hash(self: *Self, node: *Node, path: Path) !Node.Hashed {
+        if (self.skip == .deletions) return undefined;
         const own_frame = switch (node.*) {
             .branch => |branch| branch.frame,
             .ext => |ext| ext.frame,
@@ -715,7 +717,7 @@ pub const Trie = struct {
         };
         const is_leaf = node.* == .leaf;
         var list_allocator = self.allocator;
-        if (self.node_collector) |collector| if (!is_leaf) {
+        if (self.node_collector) |collector| if (!is_leaf or collector.hash_map != null) {
             list_allocator = collector.allocator;
         };
         var list = std.array_list.Managed(u8).init(list_allocator);
@@ -723,22 +725,15 @@ pub const Trie = struct {
         defer if (!collected) list.deinit();
 
         switch (node.*) {
-            .empty => {
-                node.* = Node.Hashed.init(&empty_root_hash);
-                return;
-            },
+            .empty => return self.collapse(node, Node.Hashed.init(&empty_root_hash).hashed),
             .branch => |*branch| {
-                if (branch.hash) |cached| {
-                    node.* = Node.Hashed.init(cached);
-                    return;
-                }
+                if (branch.hash) |cached| return self.collapse(node, Node.Hashed.init(&cached).hashed);
+                var refs: [16]Node.Hashed = undefined;
                 var children: [17]ChildRef = undefined;
                 for (branch.children, 0..) |child, i| {
                     if (child) |c| {
-                        if (c.* != .hashed) {
-                            try self.hash(c, path.append(@intCast(i)));
-                        }
-                        children[i] = .{ .data = c.hashed.data[0..c.hashed.len], .raw = c.hashed.len < 32 };
+                        refs[i] = try self.hash(c, path.append(@intCast(i)));
+                        children[i] = .{ .data = refs[i].data[0..refs[i].len], .raw = refs[i].len < 32 };
                     } else {
                         children[i] = .{ .data = &[_]u8{}, .raw = false };
                     }
@@ -747,47 +742,67 @@ pub const Trie = struct {
                 try rlp.serialize([17]ChildRef, self.allocator, children, &list);
             },
             .ext => |*ext| {
-                if (ext.hash) |cached| {
-                    node.* = Node.Hashed.init(cached);
-                    return;
-                }
-                try self.hash(ext.child, path.appendSlice(ext.key[0..ext.key_len]));
+                if (ext.hash) |cached| return self.collapse(node, Node.Hashed.init(&cached).hashed);
+                const child_h = try self.hash(ext.child, path.appendSlice(ext.key[0..ext.key_len]));
 
-                const child_h = ext.child.hashed;
+                var key = ext.key;
                 const encoder = struct { key: []const u8, value: ChildRef };
                 try rlp.serialize(encoder, self.allocator, .{
-                    .key = hexToCompact(ext.key[0..ext.key_len]),
+                    .key = hexToCompact(key[0..ext.key_len]),
                     .value = .{ .data = child_h.data[0..child_h.len], .raw = child_h.len < 32 },
                 }, &list);
             },
-            .leaf => |*leaf| {
-                if (leaf.hash) |cached| {
-                    node.* = Node.Hashed.init(cached);
-                    return;
-                }
-                leaf.key[leaf.key_len] = 16;
+            .leaf => |leaf| {
+                if (leaf.hash) |cached| return self.collapse(node, Node.Hashed.init(&cached).hashed);
+                var key = leaf.key;
+                key[leaf.key_len] = 16;
                 const encoder = struct { key: []const u8, value: []const u8 };
                 try rlp.serialize(encoder, self.allocator, .{
-                    .key = hexToCompact(leaf.key[0 .. leaf.key_len + 1]),
+                    .key = hexToCompact(key[0 .. leaf.key_len + 1]),
                     .value = leaf.val,
                 }, &list);
             },
-            .hashed => return,
+            .hashed => |hashed| return hashed,
         }
 
+        var ref: Node.Hashed = undefined;
         if (list.items.len < 32 and path.len > 0) {
-            node.* = Node.Hashed.init(list.items);
+            ref = Node.Hashed.init(list.items).hashed;
         } else {
             const h = keccak256(list.items);
-            node.* = Node.Hashed.init(&h);
-            if (self.node_collector) |collector| if (!is_leaf) {
-                try collector.collect(try collector.allocator.dupe(u8, path.slice()), list.items);
-                collected = true;
-            };
+            ref = Node.Hashed.init(&h).hashed;
+            if (self.node_collector) |collector| {
+                if (!is_leaf) {
+                    try collector.collect(
+                        h,
+                        try collector.allocator.dupe(u8, path.slice()),
+                        list.items,
+                    );
+                    collected = true;
+                } else if (collector.hash_map != null) {
+                    try collector.collectHashed(h, list.items);
+                    collected = true;
+                }
+            }
         }
+        _ = self.collapse(node, ref);
         if (self.stack) |*stack| if (own_frame != Node.no_frame) {
             stack.end_index = own_frame;
         };
+        return ref;
+    }
+
+    fn collapse(self: *Self, node: *Node, ref: Node.Hashed) Node.Hashed {
+        if (self.stack != null) {
+            node.* = .{ .hashed = ref };
+            return ref;
+        }
+        if (ref.len < 32) return ref; // embedded, nothing to cache
+        switch (node.*) {
+            inline .branch, .ext, .leaf => |*n| n.hash = ref.data,
+            else => {},
+        }
+        return ref;
     }
 
     fn createNode(self: *Self) !*Node {
@@ -804,7 +819,7 @@ pub const Trie = struct {
             .hashed => |hashed| {
                 if (hashed.len != 32) return;
                 const entry = nodes.getEntryContext(hashed.data, .{}) orelse return;
-                try decodeNode(self, node, entry.value_ptr.*, entry.key_ptr);
+                try decodeNode(self, node, entry.value_ptr.*, entry.key_ptr.*);
                 try resolveFromMap(self, node, nodes, depth);
             },
             .branch => |branch| {
@@ -822,7 +837,7 @@ pub const Trie = struct {
         }
     }
 
-    fn decodeNode(self: *Self, node: *Node, encoded: []const u8, node_hash: ?*[32]u8) anyerror!void {
+    fn decodeNode(self: *Self, node: *Node, encoded: []const u8, node_hash: ?[32]u8) anyerror!void {
         var items: []rlp.RawValue = undefined;
         const consumed = try rlp.deserialize([]rlp.RawValue, self.allocator, encoded, &items);
         defer self.allocator.free(items);
@@ -870,6 +885,52 @@ pub const Trie = struct {
         child.* = Node.Hashed.init(payload);
         return child;
     }
+
+    // Parallel hasher helpers
+    pub fn rootBranch(self: *Self) !?*Node.Branch {
+        if (self.root == .hashed) {
+            var path_buf: [64]u8 = undefined;
+            try self.resolveHashed(&self.root, .{ .buf = &path_buf, .len = 0 });
+        }
+        return if (self.root == .branch) &self.root.branch else null;
+    }
+
+    pub fn updateRootChild(self: *Self, branch: *Node.Branch, nibble: u4, keys: []const [32]u8, values: [][]const u8) !void {
+        std.debug.assert(keys.len != 0);
+        std.debug.assert(keys.len == values.len);
+        std.debug.assert(self.stack == null);
+        for (keys) |k| std.debug.assert(k[0] >> 4 == nibble);
+
+        const child = branch.children[nibble];
+        if (child == null) {
+            child = try self.createNode();
+            child.?.* = .empty;
+            branch.children[nibble] = child;
+        }
+
+        var path_buf: [64]u8 = undefined;
+        path_buf[0] = nibble;
+        try self.updateAt(child.?, .{ .buf = &path_buf, .len = 1 }, keys, values);
+    }
+
+    pub fn finishRootChildren(self: *Self) !void {
+        const branch = &self.root.branch;
+        for (&branch.children) |*child| {
+            if (child.*) |c| if (c.* == .empty) {
+                child.* = null;
+            };
+        }
+        branch.hash = null;
+        var path_buf: [64]u8 = undefined;
+        try self.collapseBranch(&self.root, branch, .{ .buf = &path_buf, .len = 0 });
+    }
+
+    pub fn hashRootChild(self: *Self, branch: *Node.Branch, nibble: u4) !void {
+        const child = branch.children[nibble] orelse return;
+        var path_buf: [64]u8 = undefined;
+        path_buf[0] = nibble;
+        _ = try self.hash(child, .{ .buf = &path_buf, .len = 1 });
+    }
 };
 
 fn stackTrieRoot(buffer: *[Trie.stack_size]u8, keys: []const [32]u8, values: [][]const u8, batch_sizes: []const usize) ![32]u8 {
@@ -884,22 +945,39 @@ fn stackTrieRoot(buffer: *[Trie.stack_size]u8, keys: []const [32]u8, values: [][
     if (start < keys.len) try trie.updateNoDeletions(keys[start..], values[start..]);
     return trie.rootHash();
 }
+
 pub const NodeCollector = struct {
     const Self = @This();
     pub const Node = struct { path: []const u8, blob: []const u8 };
 
     allocator: std.mem.Allocator,
     nodes: []Self.Node,
+    hash_map: ?NodesHashMap = null,
     index: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_nodes: usize) !Self {
         return .{ .allocator = allocator, .nodes = try allocator.alloc(Self.Node, max_nodes) };
     }
 
-    pub fn collect(self: *Self, path: []const u8, blob: []const u8) !void {
+    pub fn initWithHashMap(allocator: std.mem.Allocator, max_nodes: usize) !Self {
+        var c: Self = try .init(allocator, max_nodes);
+        c.hash_map = .empty;
+        try c.hash_map.?.ensureTotalCapacity(allocator, @intCast(max_nodes));
+        return c;
+    }
+
+    pub fn collect(self: *Self, hash: [32]u8, path: []const u8, blob: []const u8) !void {
         if (self.index >= self.nodes.len) return error.OutOfMemory;
         self.nodes[self.index] = .{ .blob = blob, .path = path };
         self.index += 1;
+        if (blob.len > 0) try self.collectHashed(hash, blob);
+    }
+
+    pub fn collectHashed(self: *Self, hash: [32]u8, blob: []const u8) !void {
+        if (self.hash_map) |*hm| {
+            if (hm.available == 0) return error.OutOfMemory;
+            hm.putAssumeCapacity(hash, blob);
+        } else return;
     }
 
     pub fn collected(self: *Self) []Self.Node {

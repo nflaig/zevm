@@ -13,6 +13,9 @@ const Deps = struct {
     mcl_mod: *std.Build.Module,
     zkvm_mod: *std.Build.Module,
     rlp_mod: *std.Build.Module,
+    cache_mod: *std.Build.Module,
+    snappy_mod: *std.Build.Module,
+    lmdbx_mod: *std.Build.Module,
 };
 
 fn linkDeps(mod: *std.Build.Module, d: Deps, platform: Platform) void {
@@ -26,6 +29,9 @@ fn linkDeps(mod: *std.Build.Module, d: Deps, platform: Platform) void {
             mod.addImport("blst", d.blst_mod);
             mod.addImport("ckzg", d.ckzg4844_mod);
             mod.addImport("trusted_setup", d.trusted_setup_mod);
+            mod.addImport("cache", d.cache_mod);
+            mod.addImport("snappy", d.snappy_mod);
+            mod.addImport("lmdbx", d.lmdbx_mod);
         },
         .zkvm => {
             mod.addImport("zkvm", d.zkvm_mod);
@@ -107,48 +113,6 @@ pub const Platform = enum {
     zkvm,
 };
 
-fn createGuestModule(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    platform: Platform,
-    d: Deps,
-    main: std.Build.LazyPath,
-    chain_id: u64,
-) *std.Build.Module {
-    const options = b.addOptions();
-    options.addOption(u64, "chain_id", chain_id);
-
-    const ssz_dep = b.dependency("ssz", .{ .target = target, .optimize = optimize });
-
-    const guest_cs_mod = b.createModule(
-        .{ .root_source_file = b.path("src/stateless/committed_state.zig"), .target = target, .optimize = optimize, .link_libc = false, .single_threaded = true, .imports = &.{
-            .{ .name = "rlp", .module = d.rlp_mod },
-            .{ .name = "ssz", .module = ssz_dep.module("ssz.zig") },
-        } },
-    );
-    const guest_zkvm_zevm_mod = createZevmModule(b, target, optimize, guest_cs_mod, platform, d);
-    guest_zkvm_zevm_mod.link_libc = false;
-    guest_zkvm_zevm_mod.single_threaded = true;
-    var guest_mod = b.createModule(.{
-        .root_source_file = main,
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-        .single_threaded = true,
-        .imports = &.{
-            .{ .name = "zkvm", .module = d.zkvm_mod },
-            .{ .name = "zevm", .module = guest_zkvm_zevm_mod },
-            .{ .name = "committed_state", .module = guest_cs_mod },
-            .{ .name = "rlp", .module = d.rlp_mod },
-            .{ .name = "ssz", .module = ssz_dep.module("ssz.zig") },
-        },
-    });
-    guest_mod.addOptions("build_options", options);
-
-    return guest_mod;
-}
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -159,7 +123,6 @@ pub fn build(b: *std.Build) void {
     const clap_dep = b.dependency("clap", .{ .target = target, .optimize = optimize });
     const mcl_dep = b.dependency("mcl", .{});
     const rlp_dep = b.dependency("rlp", .{ .target = target, .optimize = optimize });
-    const ssz_dep = b.dependency("ssz", .{ .target = target, .optimize = optimize });
     const zisk_dep = b.dependency("zisk", .{});
     const snappy_dep = b.dependency("snappy", .{ .target = target, .optimize = optimize });
     const cache_dep = b.dependency("cache", .{ .target = target, .optimize = optimize });
@@ -199,7 +162,12 @@ pub fn build(b: *std.Build) void {
         .mcl_mod = mcl.createModule(),
         .zkvm_mod = zkvm.createModule(),
         .rlp_mod = rlp_dep.module("zig-rlp"),
+        .cache_mod = cache_dep.module("cache"),
+        .snappy_mod = snappy_dep.module("snappy"),
+        .lmdbx_mod = mdbx_dep.module("lmdbx"),
     };
+
+    const client_id = clientId(b, target.result);
 
     // Public surface
     const options = b.addOptions();
@@ -214,6 +182,7 @@ pub fn build(b: *std.Build) void {
         "Platform selector",
     ) orelse .native;
     options.addOption(Platform, "platform", public_platform);
+    options.addOption([]const u8, "client_id", client_id);
     const zevm_mod = b.addModule("zevm", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -237,31 +206,33 @@ pub fn build(b: *std.Build) void {
     const native_opts = b.addOptions();
     native_opts.addOption(State, "state", .empty);
     native_opts.addOption(Platform, "platform", .native);
+    native_opts.addOption([]const u8, "client_id", client_id);
     // Independent state-reader module; consumers can retain a separately pinned
     // execution engine. This needs only RLP and MDBX, not node/EVM libraries.
+    const reader_opts = b.addOptions();
+    reader_opts.addOption(State, "state", .empty);
+    reader_opts.addOption(Platform, "platform", .native);
+    reader_opts.addOption(bool, "state_only", true);
     const native_state = b.addModule("native_state", .{
         .root_source_file = b.path("src/native_state.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    native_state.addOptions("build_options", native_opts);
+    native_state.addOptions("build_options", reader_opts);
     native_state.addImport("rlp", deps.rlp_mod);
     native_state.addImport("lmdbx", mdbx_dep.module("lmdbx"));
     const native_state_tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = b.path("src/native_state_tests.zig"), .target = target, .optimize = optimize, .link_libc = true }),
         .use_llvm = true,
     });
-    native_state_tests.root_module.addOptions("build_options", native_opts);
+    native_state_tests.root_module.addOptions("build_options", reader_opts);
     native_state_tests.root_module.addImport("rlp", deps.rlp_mod);
     native_state_tests.root_module.addImport("lmdbx", mdbx_dep.module("lmdbx"));
     b.step("test-native-state", "Qualify native exact-parent state leases and direct reads")
         .dependOn(&b.addRunArtifact(native_state_tests).step);
     unit_tests.root_module.addOptions("build_options", native_opts);
     linkDeps(unit_tests.root_module, deps, .native);
-    unit_tests.root_module.addImport("cache", cache_dep.module("cache"));
-    unit_tests.root_module.addImport("snappy", snappy_dep.module("snappy"));
-    unit_tests.root_module.addImport("lmdbx", mdbx_dep.module("lmdbx"));
     unit_tests.root_module.addImport("metrics", metrics_dep.module("metrics"));
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
@@ -442,7 +413,16 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     engine_tests.root_module.link_libcpp = true;
-    engine_tests.root_module.addImport("zevm", test_zevm_mod);
+    const engine_zevm_mod = createZevmModule(
+        b,
+        target,
+        optimize,
+        b.createModule(.{ .root_source_file = b.path("test/node_committed_state.zig"), .target = target, .optimize = optimize }),
+        .native,
+        deps,
+    );
+    engine_zevm_mod.addImport("metrics", metrics_dep.module("metrics"));
+    engine_tests.root_module.addImport("zevm", engine_zevm_mod);
     engine_tests.stack_size = 64 * 1024 * 1024;
     b.installArtifact(engine_tests);
     const run_engine_tests = b.addRunArtifact(engine_tests);
@@ -488,7 +468,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    stateless_cs_mod.addImport("ssz", ssz_dep.module("ssz.zig"));
     stateless_cs_mod.addImport("rlp", rlp_dep.module("zig-rlp"));
     const stateless_zevm_mod = createZevmModule(b, target, optimize, stateless_cs_mod, .native, deps);
     const guest_mod = b.createModule(.{
@@ -499,7 +478,7 @@ pub fn build(b: *std.Build) void {
     guest_mod.addImport("zevm", stateless_zevm_mod);
     guest_mod.addImport("committed_state", stateless_cs_mod);
     guest_mod.addImport("rlp", rlp_dep.module("zig-rlp"));
-    guest_mod.addImport("ssz", ssz_dep.module("ssz.zig"));
+    guest_mod.addImport("ssz", sszModule(b, target, optimize, .native, deps));
     guest_mod.addOptions("build_options", guest_options);
 
     const zkevm_test_step = b.step("zk-tests", "Run zkEVM blockchain tests");
@@ -611,14 +590,87 @@ pub fn build(b: *std.Build) void {
         .root_module = node_mod,
         .use_llvm = true,
     });
+    main_exe.root_module.omit_frame_pointer = b.option(bool, "omit-frame-pointer", "Omit frame pointers in the zevm executable");
     linkDeps(main_exe.root_module, deps, .native);
-    main_exe.root_module.addImport("snappy", snappy_dep.module("snappy"));
-    main_exe.root_module.addImport("cache", cache_dep.module("cache"));
-    main_exe.root_module.addImport("lmdbx", mdbx_dep.module("lmdbx"));
     main_exe.root_module.addImport("clap", clap_dep.module("clap"));
     main_exe.root_module.addImport("metrics", metrics_dep.module("metrics"));
-    main_exe.root_module.addOptions("build_options", native_opts);
+    const main_opts = b.addOptions();
+    main_opts.addOption(State, "state", .external);
+    main_opts.addOption(Platform, "platform", .native);
+    main_opts.addOption([]const u8, "client_id", client_id);
+    main_exe.root_module.addOptions("build_options", main_opts);
+    const main_cs_mod = b.createModule(.{ .root_source_file = b.path("test/node_committed_state.zig"), .target = target, .optimize = optimize });
+    main_cs_mod.addImport("zevm", main_exe.root_module);
+    main_exe.root_module.addImport("committed_state", main_cs_mod);
     const main_step = b.step("zevm", "");
     const main_install = b.addInstallArtifact(main_exe, .{});
     main_step.dependOn(&main_install.step);
+}
+
+// lodestar's ssz, with its hashtree backend swapped for ssz_hasher.zig
+fn sszModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, platform: Platform, d: Deps) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(Platform, "platform", platform);
+    const hasher = b.createModule(.{
+        .root_source_file = b.path("src/stateless/ssz_hasher.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zkvm", .module = d.zkvm_mod }},
+    });
+    hasher.addOptions("build_options", options);
+
+    const lodestar = b.dependency("lodestar_z", .{ .target = target, .optimize = optimize });
+    lodestar.module("hashing").addImport("hashtree", hasher);
+    return lodestar.module("ssz");
+}
+
+fn createGuestModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: Platform,
+    d: Deps,
+    main: std.Build.LazyPath,
+    chain_id: u64,
+) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(u64, "chain_id", chain_id);
+
+    const guest_cs_mod = b.createModule(
+        .{ .root_source_file = b.path("src/stateless/committed_state.zig"), .target = target, .optimize = optimize, .link_libc = false, .single_threaded = true, .imports = &.{
+            .{ .name = "rlp", .module = d.rlp_mod },
+        } },
+    );
+    const guest_zkvm_zevm_mod = createZevmModule(b, target, optimize, guest_cs_mod, platform, d);
+    guest_zkvm_zevm_mod.link_libc = false;
+    guest_zkvm_zevm_mod.single_threaded = true;
+    var guest_mod = b.createModule(.{
+        .root_source_file = main,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "zkvm", .module = d.zkvm_mod },
+            .{ .name = "zevm", .module = guest_zkvm_zevm_mod },
+            .{ .name = "committed_state", .module = guest_cs_mod },
+            .{ .name = "rlp", .module = d.rlp_mod },
+            .{ .name = "ssz", .module = sszModule(b, target, optimize, platform, d) },
+        },
+    });
+    guest_mod.addOptions("build_options", options);
+
+    return guest_mod;
+}
+
+fn clientId(b: *std.Build, target: std.Target) []const u8 {
+    const version = b.option([]const u8, "version", "Version embedded in the p2p client id (default: git describe)") orelse gitDescribe(b);
+    return b.fmt("zevm/{s}/{t}-{t}/zig{s}", .{ version, target.os.tag, target.cpu.arch, @import("builtin").zig_version_string });
+}
+
+fn gitDescribe(b: *std.Build) []const u8 {
+    const root = b.root.toString(b.allocator) catch return "unknown";
+    var code: u8 = undefined;
+    const out = b.runAllowFail(&.{ "git", "-C", root, "describe", "--tags", "--always", "--dirty" }, &code, .ignore) catch return "unknown";
+    return std.mem.trim(u8, out, &std.ascii.whitespace);
 }

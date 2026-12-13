@@ -11,17 +11,20 @@ const snap = @import("devp2p/snap.zig");
 const kv = @import("db/kv.zig");
 const enr = @import("devp2p/enr.zig");
 const bootnodes = @import("devp2p/bootnodes.zig");
+pub const node_view = @import("node/view.zig"); // for the committed_state module
+
 const EthDb = @import("db/eth.zig").Eth;
+const PeerCache = @import("devp2p/peer_cache.zig").Cache;
 const Dialer = @import("devp2p/dialer.zig").Dialer;
 const SlabAllocator = @import("devp2p/allocator.zig").SlabAllocator;
 const Record = @import("devp2p/enr.zig").Record;
 const forks = @import("forks.zig");
-const blockchain = @import("node/blockchain.zig");
-const Blockchain = blockchain.Blockchain;
+const config = @import("node/config.zig");
 const Downloader = @import("node/downloader.zig").Downloader;
 const FileStorage = @import("db/file.zig").Storage;
 const EthApi = @import("rpc/eth.zig").Eth;
 const EngineApi = @import("rpc/engine.zig").Engine;
+const Engine = @import("node/engine.zig").Engine;
 const RpcServer = @import("rpc/jsonrpc.zig").Server;
 const RpcHttpServer = @import("rpc/http.zig").HttpServer;
 const jwt = @import("rpc/jwt.zig");
@@ -46,6 +49,7 @@ pub const BuilderOptions = struct {
     output_dir: ?[]const u8,
     every_slots: u16 = 1,
 };
+const Ecdsa = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
 
 pub const std_options: std.Options = .{
     .log_level = .info,
@@ -61,6 +65,7 @@ const params = clap.parseParamsComptime(
     \\-d, --datadir <str>       Data directory (default: datadir).
     \\    --port <u16>          RLPx TCP listening port (default: 30303).
     \\    --discovery-port <u16> discv5 UDP listening port (default: 33034).
+    \\    --external-ip <str>   External IPv4 address to advertise in the node record (default: none).
     \\    --bootnode <str>...   Bootnode ENR, can be repeated. Replaces the network's default bootnodes.
     \\    --http-addr <str>     JSON-RPC HTTP listening address (default: 127.0.0.1).
     \\    --http-port <u16>     JSON-RPC HTTP listening port (default: 8545).
@@ -69,6 +74,7 @@ const params = clap.parseParamsComptime(
     \\    --authrpc-jwtsecret <str> Path to the hex-encoded JWT secret; created if missing (default: <datadir>/jwt.hex).
     \\    --metrics-addr <str>  Prometheus metrics HTTP listening address (default: 127.0.0.1).
     \\    --metrics-port <u16>  Prometheus metrics HTTP listening port (default: 6060).
+    \\    --peer-cache          Reuse recent outbound signed peers in datadir (requires --shadow-state).
     \\    --shadow-state        Enable exact-parent state witness qualification.
     \\    --shadow-state-max-db-gib <str> Explicit shadow MDBX cap in GiB (1..256; default 16; requires --shadow-state).
     \\    --shadow-beacon-url <str> Follow a trusted local post-Gloas beacon node (requires --shadow-state).
@@ -88,15 +94,17 @@ const parsers = .{
 };
 
 const Options = struct {
-    config: blockchain.Config,
+    config: config.Config,
     bootnodes: []const []const u8,
     datadir: []const u8,
     port: u16,
     discovery_port: u16,
+    tcp_addr: std.Io.net.IpAddress,
     http_addr: std.Io.net.IpAddress,
     authrpc_addr: std.Io.net.IpAddress,
     authrpc_jwtsecret: ?[]const u8,
     metrics_addr: std.Io.net.IpAddress,
+    peer_cache: bool,
     shadow_state: bool,
     shadow_database_limit: isize,
     shadow_beacon_url: ?[]const u8,
@@ -135,6 +143,8 @@ const Options = struct {
         const shadow_database_limit = try shadow_limits.parseDatabaseLimit(res.args.@"shadow-state" != 0, res.args.@"shadow-state-max-db-gib");
         if (res.args.@"shadow-beacon-url" != null and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
+        if (res.args.@"peer-cache" != 0 and res.args.@"shadow-state" == 0)
+            return error.ShadowStateRequired;
         if (res.args.@"public-intake-observer" != 0 and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
         const native_builder = res.args.@"native-builder" != 0;
@@ -150,21 +160,23 @@ const Options = struct {
             break :blk try std.fmt.parseInt(u160, value[2..], 16);
         } else 0;
         if (native_builder and fee_recipient == 0) return error.ExplicitBuilderFeeRecipientRequired;
+        const port = res.args.port orelse 30303;
         return .{
             .native_builder = native_builder,
             .builder_fee_recipient = fee_recipient,
             .builder_blobs = res.args.@"native-builder-blobs" != 0,
             .builder_output_dir = res.args.@"native-builder-output-dir",
             .builder_every_slots = every_slots,
+            .peer_cache = res.args.@"peer-cache" != 0,
             .shadow_state = res.args.@"shadow-state" != 0,
             .shadow_database_limit = shadow_database_limit,
             .shadow_beacon_url = res.args.@"shadow-beacon-url",
             .public_intake_observer = res.args.@"public-intake-observer" != 0,
             .config = switch (network) {
-                .glamsterdam_devnet8 => blockchain.glamsterdam_devnet8_config,
-                .mainnet => blockchain.mainnet_config,
-                .sepolia => blockchain.sepolia_config,
-                .hoodi => blockchain.hoodi_config,
+                .glamsterdam_devnet8 => config.glamsterdam_devnet8_config,
+                .mainnet => config.mainnet_config,
+                .sepolia => config.sepolia_config,
+                .hoodi => config.hoodi_config,
             },
             .bootnodes = if (res.args.bootnode.len > 0) res.args.bootnode else switch (network) {
                 .glamsterdam_devnet8 => &bootnodes.glamsterdam_devnet8,
@@ -173,8 +185,12 @@ const Options = struct {
                 .hoodi => &bootnodes.hoodi,
             },
             .datadir = res.args.datadir orelse "datadir",
-            .port = res.args.port orelse 30303,
+            .port = port,
             .discovery_port = res.args.@"discovery-port" orelse 33034,
+            .tcp_addr = .{ .ip4 = if (res.args.@"external-ip") |ip| std.Io.net.Ip4Address.parse(ip, port) catch |e| {
+                std.log.err("invalid --external-ip {s}: {}", .{ ip, e });
+                std.process.exit(1);
+            } else .unspecified(port) },
             .http_addr = std.Io.net.IpAddress.parse(http_addr, http_port) catch |e| {
                 std.log.err("invalid --http-addr {s}: {}", .{ http_addr, e });
                 std.process.exit(1);
@@ -200,6 +216,32 @@ fn openDataSubdir(io: std.Io, allocator: std.mem.Allocator, datadir: std.Io.Dir,
     return allocator.dupe(u8, path[0..len]);
 }
 
+fn loadOrCreateNodeKey(io: std.Io, datadir: std.Io.Dir) !Ecdsa.KeyPair {
+    const file_name = "nodekey";
+
+    var buf: [128]u8 = undefined;
+    if (datadir.readFile(io, file_name, &buf)) |contents| {
+        const secret = jwt.parseSecret(contents) catch |e| {
+            std.log.err("invalid node key in {s}: {}", .{ file_name, e });
+            return e;
+        };
+        return Ecdsa.KeyPair.fromSecretKey(try .fromBytes(secret));
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+
+    const kp = Ecdsa.KeyPair.generate(io);
+    const hex = std.fmt.bytesToHex(kp.secret_key.toBytes(), .lower);
+    try datadir.writeFile(io, .{
+        .sub_path = file_name,
+        .data = &hex,
+        .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) },
+    });
+    std.log.info("generated node key at {s}", .{file_name});
+    return kp;
+}
+
 pub fn main(init: std.process.Init) !void {
     return mainWithBuilder(init, void);
 }
@@ -207,6 +249,9 @@ pub fn main(init: std.process.Init) !void {
 /// Builder is a specialized native adapter, not an RPC service. Its callbacks
 /// copy bounded inputs; its own joined task owns construction and intake drain.
 pub fn mainWithBuilder(init: std.process.Init, comptime Builder: type) !void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(init.io.userdata));
+    threaded.setAsyncLimit(.unlimited);
+
     var shutdown = try Shutdown.init();
     defer shutdown.deinit(init.io);
 
@@ -241,12 +286,12 @@ pub fn mainWithBuilder(init: std.process.Init, comptime Builder: type) !void {
 }
 
 fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void {
-    const kp = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256.KeyPair.generate(init.io);
-
     var slabs = SlabAllocator.init(init.arena.allocator());
 
     var datadir = try std.Io.Dir.cwd().createDirPathOpen(init.io, opts.datadir, .{});
     defer datadir.close(init.io);
+    // The builder uses a fresh identity and publishes no endpoints.
+    const kp = if (opts.shadow_state) Ecdsa.KeyPair.generate(init.io) else try loadOrCreateNodeKey(init.io, datadir);
     const static_path = try openDataSubdir(init.io, init.arena.allocator(), datadir, "static");
     const mdbx_path = try openDataSubdir(init.io, init.arena.allocator(), datadir, "mdbx");
 
@@ -262,23 +307,25 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
         const geometry = (try store.env.info()).geo;
         std.log.info("shadow database bound: configured {} bytes, current {} bytes, upper {} bytes", .{ opts.shadow_database_limit, geometry.current, geometry.upper });
     }
-    var eth_db = EthDb.init(&store);
+    var eth_db = EthDb.initWithHeaders(init.io, slabs.allocator(), &store, &fs);
+    if (fs.ranges[@backingInt(FileStorage.Table.headers)] == null) {
+        try eth_db.appendHeader(&opts.config.genesis_header);
+    }
 
-    var bc = try Blockchain.init(init.io, slabs.allocator(), opts.config, &fs, &eth_db);
-
-    var id_filter = forks.IdFilter.init(bc.genesisHash(), &bc.cfg.fork_schedule);
-    const genesis_head_header = try bc.headHeader();
+    const genesis_hash = opts.config.genesis_header.hash();
+    var id_filter = forks.IdFilter.init(genesis_hash, &opts.config.fork_schedule);
+    const genesis_head_header = try eth_db.headHeader();
 
     var ethproto = try eth.Provider.init(slabs.allocator());
     ethproto.hello = .{
         .status = .{
             .protocol_version = 71,
-            .network_id = bc.chainId(),
-            .genesis = bc.genesisHash(),
+            .network_id = opts.config.chain_id,
+            .genesis = genesis_hash,
             .fork_id = id_filter.currentId(genesis_head_header.number, genesis_head_header.timestamp),
             .earliest_block = 0,
-            .latest_block = (try bc.head()).number,
-            .latest_block_hash = (try bc.head()).hash,
+            .latest_block = (try eth_db.head()).number,
+            .latest_block_hash = (try eth_db.head()).hash,
         },
     };
     var snapproto = try snap.Provider.init(slabs.allocator());
@@ -291,17 +338,30 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     ethproto.server = &rlpx_server;
     snapproto.server = &rlpx_server;
 
+    var cache: PeerCache = .{ .io = init.io, .dir = datadir, .genesis = genesis_hash };
+    if (opts.peer_cache) rlpx_server.peer_cache = &cache;
+
     var rlpx_thread = try init.io.concurrent(rlpx.Server.run, .{&rlpx_server});
     defer rlpx_thread.cancel(init.io) catch {};
 
-    var dialer = Dialer.init(&rlpx_server, &id_filter, &bc);
+    var dialer = Dialer.init(&rlpx_server, &id_filter, &eth_db);
     defer dialer.deinit(init.io);
+    var cache_task: ?std.Io.Future(void) = null;
+    defer if (cache_task) |*task| task.cancel(init.io);
+    if (opts.peer_cache) {
+        cache.load() catch |err| std.log.warn("peer cache ignored: {s}", .{@errorName(err)});
+        for (cache.seeds.entries[0..cache.seeds.count]) |*seed|
+            dialer.dial(init.io, seed.record, seed.raw.slice(), true);
+        std.log.info("peer_cache loaded={d}", .{cache.seeds.count});
+        cache_task = init.io.concurrent(PeerCache.run, .{&cache}) catch null;
+    }
 
     var server = try discv5.Server.init(
         slabs.allocator(),
         init.io,
         kp,
         opts.discovery_port,
+        if (opts.shadow_state) null else opts.tcp_addr,
         try bootnodes.parse(init.arena.allocator(), opts.bootnodes),
         &dialer,
     );
@@ -311,12 +371,13 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     var downloader = try Downloader.init(
         init.io,
         slabs.allocator(),
-        &bc,
+        &opts.config,
         &eth_db,
         &ethproto,
         &snapproto,
     );
 
+    downloader.peer_cache = rlpx_server.peer_cache;
     var snapshots: Snapshots = .{ .io = init.io, .store = &store };
     defer snapshots.deinit();
     var builder: ?*Builder = null;
@@ -361,16 +422,19 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
         tracker_thread = try init.io.concurrent(consensus.Tracker.run, .{t});
     }
     defer if (tracker_thread) |*thread| thread.cancel(init.io) catch {};
+    var engine: Engine = try .init(init.io, slabs.allocator(), &opts.config, &eth_db, &downloader);
+    defer engine.deinit();
 
     const metrics_sources = [_]metrics.Source{
         .from(rlpx.Server, &rlpx_server),
         .from(Downloader, &downloader),
+        .from(Engine, &engine),
     };
     var metrics_http: metrics.HttpServer = try .init(init.io, slabs.allocator(), &metrics_sources, opts.metrics_addr);
     var metrics_thread = try init.io.concurrent(metrics.HttpServer.run, .{&metrics_http});
     defer metrics_thread.cancel(init.io) catch {};
 
-    var eth_api: EthApi = .init(&bc, &downloader);
+    var eth_api: EthApi = .init(&opts.config, &eth_db, &downloader);
     var jsonrpc_server: RpcServer = .{};
     try eth_api.register(init.arena.allocator(), &jsonrpc_server);
     if (opts.shadow_state) try shadow_api.register(init.arena.allocator(), &jsonrpc_server);
@@ -382,8 +446,9 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     const jwt_secret = try jwt.loadOrCreateSecret(init.io, datadir, opts.authrpc_jwtsecret);
     var authrpc_server: RpcServer = .{};
     try eth_api.register(init.arena.allocator(), &authrpc_server);
-    var engine_api: EngineApi = .init(&bc, &downloader);
-    try engine_api.register(init.arena.allocator(), &authrpc_server);
+    var engine_api: EngineApi = .init(&engine);
+    // The beacon tracker is the sole source of trusted targets for shadow state.
+    if (!opts.shadow_state) try engine_api.register(init.arena.allocator(), &authrpc_server);
 
     var authrpc_http = (try RpcHttpServer.init(init.io, slabs.allocator(), &authrpc_server, opts.authrpc_addr))
         .with_auth(jwt_secret);

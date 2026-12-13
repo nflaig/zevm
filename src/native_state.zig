@@ -23,6 +23,7 @@ pub const trie = @import("trie/trie.zig");
 pub const AccountTrie = @import("trie/account_trie.zig").AccountTrie;
 pub const StorageTrie = @import("trie/storage_trie.zig").StorageTrie;
 pub const snapshot = @import("db/snapshot.zig");
+pub const trie_db = @import("db/trie.zig");
 pub const Eth = @import("db/eth.zig").Eth;
 pub const Snapshots = snapshot.Snapshots;
 const View = snapshot.View;
@@ -219,8 +220,9 @@ pub const Lease = struct {
     /// state can reconstruct a leaf only if its encoding matches the trie hash.
     pub fn readAccount(self: *const Lease, a: A, address: u160) !types.Account {
         const view = try self.checkedView();
-        var account_trie = try self.owner.eth.openAccountTrie(a, view.txn, view.header.state_root);
-        defer self.owner.eth.closeAccountTrie(&account_trie);
+        var account_trie_resolver = try trie_db.AccountTrieResolver.init(self.owner.eth, view.txn);
+        defer account_trie_resolver.deinit();
+        var account_trie = account_trie_resolver.openTrie(a, view.header.state_root);
         const encoded = try account_trie.inner.getAuthenticated(types.keccakOfU160(address)) orelse return types.EmptyAccount;
         var account: types.Account = undefined;
         if (try rlp.deserialize(types.Account, a, encoded, &account) != encoded.len) return error.MalformedAccount;
@@ -235,8 +237,9 @@ pub const Lease = struct {
         const account = try self.readAccount(a, address);
         if (std.meta.eql(account.storage_hash, types.empty_root_hash)) return 0;
         const view = try self.checkedView();
-        var storage_trie = try self.owner.eth.openStorageTrie(a, view.txn, types.keccakOfU160(address), account.storage_hash);
-        defer self.owner.eth.closeStorageTrie(&storage_trie);
+        var storage_trie_resolver = try trie_db.StorageTrieResolver.init(self.owner.eth, view.txn);
+        defer storage_trie_resolver.deinit();
+        var storage_trie = storage_trie_resolver.openTrie(a, types.keccakOfU160(address), account.storage_hash);
         const encoded = try storage_trie.inner.getAuthenticated(types.keccakOfU256(slot)) orelse return 0;
         var value: u256 = undefined;
         if (try rlp.deserialize(u256, a, encoded, &value) != encoded.len) return error.MalformedStorage;
@@ -276,12 +279,14 @@ pub const Lease = struct {
                     // A storage edge can only be installed after its owner
                     // root. At capacity no new edges are admitted either.
                     const root = cache.entries.get(NodeCache.Key.init(address, &.{})).?.hash;
-                    var storage_trie = try self.owner.eth.openStorageTrie(a, view.txn, types.keccakOfU160(address), root);
-                    defer self.owner.eth.closeStorageTrie(&storage_trie);
+                    var storage_trie_resolver = try trie_db.StorageTrieResolver.init(self.owner.eth, view.txn);
+                    defer storage_trie_resolver.deinit();
+                    var storage_trie = storage_trie_resolver.openTrie(a, types.keccakOfU160(address), root);
                     break :storage try storage_trie.inner.nodePreimageAtPath(path, expected_hash);
                 } else account: {
-                    var account_trie = try self.owner.eth.openAccountTrie(a, view.txn, view.header.state_root);
-                    defer self.owner.eth.closeAccountTrie(&account_trie);
+                    var account_trie_resolver = try trie_db.AccountTrieResolver.init(self.owner.eth, view.txn);
+                    defer account_trie_resolver.deinit();
+                    var account_trie = account_trie_resolver.openTrie(a, view.header.state_root);
                     break :account try account_trie.inner.nodePreimageAtPath(path, expected_hash);
                 };
                 try self.rememberNode(a, cache, key, expected_hash, bytes);
@@ -315,12 +320,14 @@ pub const Lease = struct {
                 }
                 break :root (try self.readAccount(a, address)).storage_hash;
             };
-            var storage_trie = try self.owner.eth.openStorageTrie(a, view.txn, types.keccakOfU160(address), storage_root);
-            defer self.owner.eth.closeStorageTrie(&storage_trie);
+            var storage_trie_resolver = try trie_db.StorageTrieResolver.init(self.owner.eth, view.txn);
+            defer storage_trie_resolver.deinit();
+            var storage_trie = storage_trie_resolver.openTrie(a, types.keccakOfU160(address), storage_root);
             return storage_trie.inner.nodeAtPath(path, expected_hash);
         }
-        var account_trie = try self.owner.eth.openAccountTrie(a, view.txn, view.header.state_root);
-        defer self.owner.eth.closeAccountTrie(&account_trie);
+        var account_trie_resolver = try trie_db.AccountTrieResolver.init(self.owner.eth, view.txn);
+        defer account_trie_resolver.deinit();
+        var account_trie = account_trie_resolver.openTrie(a, view.header.state_root);
         return account_trie.inner.nodeAtPath(path, expected_hash);
     }
 
