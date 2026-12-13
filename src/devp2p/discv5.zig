@@ -41,6 +41,38 @@ const seen_bytes = seen_bits / 8;
 const seen_probes = 8;
 const walk_seeds = 8;
 
+// A cold node needs more chances to find peers on a sparse fork. Bound the
+// extra FINDNODE requests independently of the steady one-in-sixteen sample.
+// The budget belongs to the server run, so a walk restart cannot refill it.
+const BootstrapWalk = struct {
+    const window_ms = 60_000;
+    const target_connections = 8;
+    const burst = 32;
+    const per_second = 64;
+
+    start_ms: i64,
+    last_ms: i64,
+    milli_tokens: u32 = burst * 1000,
+
+    fn init(now_ms: i64) BootstrapWalk {
+        return .{ .start_ms = now_ms, .last_ms = now_ms };
+    }
+
+    fn active(self: *const BootstrapWalk, now_ms: i64) bool {
+        return now_ms >= self.last_ms and now_ms - self.start_ms < window_ms;
+    }
+
+    fn take(self: *BootstrapWalk, now_ms: i64, connections: usize) bool {
+        if (!self.active(now_ms) or connections >= target_connections) return false;
+        const elapsed: u32 = @intCast(now_ms - self.last_ms);
+        self.last_ms = now_ms;
+        self.milli_tokens = @min(burst * 1000, self.milli_tokens + elapsed * per_second);
+        if (self.milli_tokens < 1000) return false;
+        self.milli_tokens -= 1000;
+        return true;
+    }
+};
+
 const log = std.log.scoped(.discv5);
 
 pub const Server = struct {
@@ -90,6 +122,7 @@ pub const Server = struct {
     seen: []u8,
     seen_salt: [32]u8 = undefined,
     learned: u4 = 0,
+    bootstrap: BootstrapWalk,
     sessions: cache.StringCache(Session),
     table: Table,
 
@@ -110,6 +143,7 @@ pub const Server = struct {
             .sessions = try .init(io, allocator, .{ .max_size = max_sessions }),
             .table = try .init(allocator, self_id),
             .dialer = dialer,
+            .bootstrap = .init(std.Io.Clock.awake.now(io).toMilliseconds()),
         };
         for (s.pending) |*slot| slot.valid = false;
         s.record_len = (try enr.encode(&s.record_buf, identity.secret_key.toBytes(), 1, null, null, null)).len;
@@ -370,9 +404,15 @@ pub const Server = struct {
         var nodes: Nodes = undefined;
         _ = try rlp.deserialize(Nodes, fba.allocator(), body, &nodes);
 
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const connections = if (self.bootstrap.active(now_ms))
+            self.dialer.server.connectionCount()
+        else
+            BootstrapWalk.target_connections;
         for (nodes.records) |rec| {
             const next = self.learn(rec.value) orelse continue;
-            if (next.walk) self.findNodes(next.record) catch {};
+            if (next.walk or (next.record.udpAddr() != null and self.bootstrap.take(now_ms, connections)))
+                self.findNodes(next.record) catch {};
             if (next.record.eth != null and next.record.tcpAddr() != null)
                 self.dialer.dial(self.io, next.record);
         }
@@ -726,6 +766,34 @@ test "discv5 learned endpoints require valid signatures and sample each sixteent
         try std.testing.expectEqual(i % 16 == 0, accepted.walk);
         try std.testing.expect(server.learn(bytes) == null);
     }
+}
+
+test "discv5 bootstrap walk caps bursts, time and sustained extra requests" {
+    const start = 2_000_000;
+    var budget = BootstrapWalk.init(start);
+    for (0..32) |_| try std.testing.expect(budget.take(start, 0));
+    try std.testing.expect(!budget.take(start, 0));
+    try std.testing.expect(!budget.take(start + 15, 0));
+    try std.testing.expect(budget.take(start + 16, 0));
+    try std.testing.expect(!budget.take(start + 15, 0));
+    var count: usize = 33;
+    for (17..60_000) |ms| {
+        const now = start + @as(i64, @intCast(ms));
+        while (budget.take(now, 7)) count += 1;
+    }
+    try std.testing.expectEqual(32 + 59_999 * 64 / 1000, count);
+    try std.testing.expect(!budget.take(start + 60_000, 0));
+    try std.testing.expect(!budget.take(start + 300_000, 0));
+}
+
+test "discv5 bootstrap walk pauses at target and never banks a second burst" {
+    const start = 110;
+    var budget = BootstrapWalk.init(start);
+    try std.testing.expect(!budget.take(start, 8));
+    try std.testing.expect(!budget.take(start + 55_000, 50));
+    for (0..32) |_| try std.testing.expect(budget.take(start + 55_000, 1));
+    try std.testing.expect(!budget.take(start + 55_000, 1));
+    try std.testing.expect(!budget.take(start + 60_000, 1));
 }
 
 test "discv5 seed walk wraps once, caps at eight and skips previously selected identities" {
