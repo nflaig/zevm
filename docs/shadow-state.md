@@ -174,7 +174,7 @@ marker are committed together before healing; no verified-state marker is
 written. After healing, the selected base and head are rebased to the new anchor.
 Empty account/storage SNAP responses are treated as state unavailability, with
 a ten-second backoff for that connection and requested root. Invalid proofs still
-disconnect the peer. The old-root queue must drain within 30 seconds; otherwise
+disconnect the peer. The old-root queue may drain for up to 180 seconds while ordered writes continue. After 30 seconds without a committed flush, or at the overall deadline,
 the downloader fails with `BootstrapDrainUnavailable`, preserving ordering and
 keeping state unavailable. This is bounded failure, not automatic recovery of an
 arbitrarily expired partial download.

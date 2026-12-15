@@ -42,7 +42,26 @@ const max_snap_flush: std.Io.Duration = .fromMilliseconds(500);
 const expected_code_count = 20_000_000;
 const hash_window_size = 32 << 10;
 const hash_window_nodes = 2 * hash_window_size + 128;
-const bootstrap_drain_timeout_seconds = 30;
+// Large storage ranges can take several peer round trips to drain. Only an
+// ordered, committed flush buys more time. Keep a bound even with a trickle
+// of progress so an expired root cannot hold up bootstrap indefinitely.
+const bootstrap_drain_idle_seconds = 30;
+const bootstrap_drain_limit_seconds = 180;
+
+fn bootstrapDrainExpired(start: std.Io.Timestamp, last_flush: ?std.Io.Timestamp, now: std.Io.Timestamp) bool {
+    return start.durationTo(now).toSeconds() >= bootstrap_drain_limit_seconds or
+        (last_flush orelse start).durationTo(now).toSeconds() >= bootstrap_drain_idle_seconds;
+}
+
+test "bootstrap drain extends only on flush progress and remains bounded" {
+    const ts = std.Io.Timestamp.fromNanoseconds;
+    const s = std.time.ns_per_s;
+    try std.testing.expect(!bootstrapDrainExpired(ts(0), null, ts(30 * s - 1)));
+    try std.testing.expect(bootstrapDrainExpired(ts(0), null, ts(30 * s)));
+    try std.testing.expect(!bootstrapDrainExpired(ts(0), ts(25 * s), ts(34 * s)));
+    try std.testing.expect(bootstrapDrainExpired(ts(0), ts(25 * s), ts(55 * s)));
+    try std.testing.expect(bootstrapDrainExpired(ts(0), ts(179 * s), ts(180 * s)));
+}
 const state_unavailable_backoff_ms = 10_000;
 // Only CL-managed, verified-state, single-block healing gets an early retry.
 // The existing one-second tick makes this a 1-2s acquisition budget, not a
@@ -145,6 +164,7 @@ pub const Downloader = struct {
         start_number: u64,
         started_at: std.Io.Timestamp,
         drain_started_at: ?std.Io.Timestamp = null,
+        drain_last_flush: ?std.Io.Timestamp = null,
 
         bal_requested: bool = false,
         bal_applied: bool = false,
@@ -548,6 +568,10 @@ pub const Downloader = struct {
                 .storage_ranges => try self.persistStorage(flush.validation_outcome.storage),
                 .byte_codes => |byte_codes| try self.persistCodes(flush.validation_outcome.codes, byte_codes.bytecodes),
                 else => unreachable,
+            }
+            if (self.state_heal) |*heal| {
+                if (!heal.bal_requested and self.bootstrapIncomplete())
+                    heal.drain_last_flush = std.Io.Clock.now(.awake, self.io);
             }
         }
     }
@@ -2646,8 +2670,19 @@ pub const Downloader = struct {
         if (state_heal.bal_requested == false) {
             if (!self.validating_snap_requests.empty() or !self.snap_flush_queue.empty()) {
                 if (self.bootstrapIncomplete()) if (state_heal.drain_started_at) |started| {
-                    if (started.durationTo(std.Io.Clock.now(.awake, self.io)).toSeconds() >= bootstrap_drain_timeout_seconds)
+                    const now = std.Io.Clock.now(.awake, self.io);
+                    if (bootstrapDrainExpired(started, state_heal.drain_last_flush, now)) {
+                        log.warn("bootstrap drain stalled: elapsed={}s idle={}s validating={} queued={} bytes={} pending={} inflight={}", .{
+                            started.durationTo(now).toSeconds(),
+                            (state_heal.drain_last_flush orelse started).durationTo(now).toSeconds(),
+                            self.validating_snap_requests.inner.len(),
+                            self.snap_flush_queue.inner.len(),
+                            self.snap_flush_queue_bytes,
+                            self.pending_snap_requests.inner.len(),
+                            self.inflight_snap_requests.inner.len(),
+                        });
                         return error.BootstrapDrainUnavailable;
+                    }
                 };
                 return;
             }
