@@ -365,6 +365,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
         try bootnodes.parse(init.arena.allocator(), opts.bootnodes),
         &dialer,
     );
+    server.bootstrap.builder = opts.native_builder;
     var discv_thread = try init.io.concurrent(discv5.Server.run, .{&server});
     defer discv_thread.cancel(init.io) catch {};
 

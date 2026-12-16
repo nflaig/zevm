@@ -50,8 +50,17 @@ const BootstrapWalk = struct {
     const burst = 32;
     const per_second = 64;
 
+    // A native builder can stay synced with very few peers, yet receive
+    // public transactions late. After boot, sample a few more of the signed
+    // records we already learned while the outbound set is sparse. Count
+    // active connections, including handshakes, to back off conservatively.
+    const refill_target = 24;
+    const refill_burst = 8;
+    const refill_per_second = 24;
+
     start_ms: i64,
     last_ms: i64,
+    builder: bool = false,
     milli_tokens: u32 = burst * 1000,
 
     fn init(now_ms: i64) BootstrapWalk {
@@ -59,14 +68,21 @@ const BootstrapWalk = struct {
     }
 
     fn active(self: *const BootstrapWalk, now_ms: i64) bool {
-        return now_ms >= self.last_ms and now_ms - self.start_ms < window_ms;
+        return now_ms >= self.last_ms and (self.builder or now_ms - self.start_ms < window_ms);
     }
 
     fn take(self: *BootstrapWalk, now_ms: i64, connections: usize) bool {
-        if (!self.active(now_ms) or connections >= target_connections) return false;
-        const elapsed: u32 = @intCast(now_ms - self.last_ms);
+        if (!self.active(now_ms)) return false;
+        const boot = now_ms - self.start_ms < window_ms;
+        const target: usize = if (boot) target_connections else refill_target;
+        if (connections >= target) return false;
+        const rate: u32 = if (boot) per_second else refill_per_second;
+        const capacity: u32 = if (boot) burst else refill_burst;
+        // One second suffices to fill either bucket, even after long idle
+        // periods. Cap before narrowing the monotonic delta to u32.
+        const elapsed: u32 = @intCast(@min(now_ms - self.last_ms, 1000));
         self.last_ms = now_ms;
-        self.milli_tokens = @min(burst * 1000, self.milli_tokens + elapsed * per_second);
+        self.milli_tokens = @min(capacity * 1000, self.milli_tokens + elapsed * rate);
         if (self.milli_tokens < 1000) return false;
         self.milli_tokens -= 1000;
         return true;
@@ -426,7 +442,7 @@ pub const Server = struct {
         const connections = if (self.bootstrap.active(now_ms))
             self.dialer.server.connectionCount()
         else
-            BootstrapWalk.target_connections;
+            BootstrapWalk.refill_target;
         for (nodes.records) |rec| {
             const next = self.learn(rec.value) orelse continue;
             if (next.walk or (next.record.udpAddr() != null and self.bootstrap.take(now_ms, connections)))
@@ -812,6 +828,25 @@ test "discv5 bootstrap walk pauses at target and never banks a second burst" {
     for (0..32) |_| try std.testing.expect(budget.take(start + 55_000, 1));
     try std.testing.expect(!budget.take(start + 55_000, 1));
     try std.testing.expect(!budget.take(start + 60_000, 1));
+}
+
+test "discv5 builder refill waits for bootstrap, pauses at target and bounds work after a long pause" {
+    var walk = BootstrapWalk.init(100);
+    walk.builder = true;
+    try std.testing.expect(!walk.take(60_099, 8));
+    try std.testing.expect(!walk.take(60_100, 24));
+    var count: usize = 0;
+    for (60_100..70_100) |ms| {
+        while (walk.take(@intCast(ms), 23)) count += 1;
+    }
+    try std.testing.expectEqual(8 + 9999 * 24 / 1000, count);
+    const later = 60_100 + (@as(i64, 1) << 34);
+    try std.testing.expect(!walk.take(later, 50));
+    for (0..8) |_| try std.testing.expect(walk.take(later, 1));
+    try std.testing.expect(!walk.take(later, 1));
+    try std.testing.expect(!walk.take(later - 1, 1));
+    try std.testing.expect(!walk.take(later + 41, 1));
+    try std.testing.expect(walk.take(later + 42, 1));
 }
 
 test "discv5 seed walk wraps once, caps at eight and skips previously selected identities" {
