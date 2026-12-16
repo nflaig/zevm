@@ -102,6 +102,7 @@ pub const Downloader = struct {
     consensus_probe_notice: ?HeaderHedgeNotice = null,
     consensus_probe_logged: u8 = 0,
     consensus_header_budget: HeaderHedgeBudget = .{},
+    consensus_range_budget: HeaderHedgeBudget = .{},
     consensus_reported: ?[32]u8 = null,
     ancestor_probe: ?[32]u8 = null,
     ancestors_ready: ?[32]u8 = null,
@@ -1393,7 +1394,39 @@ pub const Downloader = struct {
     }
 
     fn reissueEthRequest(self: *Self, req: *Request(eth.Message)) !void {
+        if (self.liveHeaderProbe(req))
+            return self.sendRequest(self.eth_provider, Self.pickLiveHeaderPeer, req);
         return self.sendRequest(self.eth_provider, Self.pickEthPeer, req);
+    }
+
+    fn liveHeaderProbe(self: *Self, req: *const Request(eth.Message)) bool {
+        if (req.msg != .get_block_headers or req.header_purpose != .consensus or req.header_secondary) return false;
+        const range = req.msg.get_block_headers.range;
+        if (range.amount != 1 or range.origin != .hash or range.skip != 0 or !range.reverse) return false;
+        if (self.consensus_updates == null or self.consensus_anchor == null or self.pending_bootstrap != null) return false;
+        const snapshots = self.shadow_snapshots orelse return false;
+        return snapshots.status().count != 0 and self.currentConsensusRequest(req);
+    }
+
+    // A small peer set can have no range announcements in the last 16 blocks.
+    // Prefer the usual peers. Only the exact CL head hash can fall back to
+    // one Geth range interval. Keep the epoch and per-peer request limits.
+    fn pickLiveHeaderPeer(self: *Self, msg: eth.Message) !rlpx.Server.PeerId {
+        return self.pickEthPeer(msg) catch |err| {
+            if (err != error.NoCandidatePeer) return err;
+            const now = std.Io.Clock.awake.now(self.io);
+            if (!self.consensus_range_budget.available(now)) return err;
+            const head = self.syncTarget().number;
+            var filter = PeerFilter(eth.Message).init(self, &self.inflight_eth_requests, head -| bal_announced_height_gap);
+            filter.max_earliest = head +| 1;
+            const peer = try self.eth_provider.pickRandomPeer(filter);
+            const spent = self.consensus_range_budget.spend(now);
+            std.debug.assert(spent);
+            log.info("consensus header range fallback: generation={} advertised_gap={} attempts={}", .{
+                self.consensus_probe_generation, head -| self.peer_ranges[peer.peer_index].?.range.latest_block, self.consensus_range_budget.count,
+            });
+            return peer;
+        };
     }
 
     fn popFreeEthRequest(self: *Self) ?*Request(eth.Message) {
@@ -5688,6 +5721,70 @@ const HeaderProbeTest = struct {
         try self.f.expectChildState(self.old);
     }
 };
+
+test "current head header uses a stale announcement only when all fresh peers are unavailable" {
+    for ([_]u64{ 16, 17, 20, 32 }) |gap| {
+        var h: HeaderProbeTest = undefined;
+        try h.init();
+        defer h.deinit();
+        const d = &h.f.downloader;
+        const head = d.syncTarget().number;
+        h.f.enablePeer(BalRetryTestFixture.old_peer, 0, head - gap);
+        h.f.enablePeer(BalRetryTestFixture.alternate, 0, head - 33);
+        const primary = try h.begin();
+        try std.testing.expectEqual(@as(u64, @intFromBool(gap > 16)), d.consensus_range_budget.count);
+        try std.testing.expectEqual(0, d.consensus_header_budget.count);
+        const bytes = try h.encodeHeader(h.f.child);
+        try std.testing.expect(try h.f.deliverHeader(primary.peer, primary.id, &.{bytes}));
+        try h.f.finishValidation();
+        try h.finishChild();
+    }
+}
+
+test "current head header range fallback keeps precedence, pacing, identity and scope" {
+    var h: HeaderProbeTest = undefined;
+    try h.init();
+    defer h.deinit();
+    const d = &h.f.downloader;
+    const head = d.syncTarget().number;
+    h.f.enablePeer(BalRetryTestFixture.old_peer, 0, head - 33);
+    h.f.enablePeer(BalRetryTestFixture.alternate, 0, head - 33);
+    try d.advanceConsensusTarget();
+    try std.testing.expectEqual(null, h.request(false));
+    try std.testing.expectEqual(1, d.pending_eth_requests.inner.len());
+    const req = d.pending_eth_requests.pop().?;
+    defer d.free_eth_requests.push(req);
+    d.peer_ranges[0].?.range.latest_block = head - 20;
+    d.peer_ranges[0].?.id.peer_epoch += 1;
+    try std.testing.expectError(error.NoCandidatePeer, d.reissueEthRequest(req));
+    h.f.enablePeer(BalRetryTestFixture.old_peer, head + 2, head - 20);
+    try std.testing.expectError(error.NoCandidatePeer, d.reissueEthRequest(req));
+    h.f.enablePeer(BalRetryTestFixture.old_peer, 0, head - 20);
+    try std.testing.expect(d.liveHeaderProbe(req));
+    req.header_purpose = .chain;
+    try std.testing.expectError(error.NoCandidatePeer, d.reissueEthRequest(req));
+    req.header_purpose = .consensus;
+    req.msg.get_block_headers.range.amount = 2;
+    try std.testing.expect(!d.liveHeaderProbe(req));
+    req.msg.get_block_headers.range.amount = 1;
+    req.header_generation -= 1;
+    try std.testing.expect(!d.liveHeaderProbe(req));
+    req.header_generation += 1;
+    d.pending_bootstrap = h.f.parent;
+    try std.testing.expect(!d.liveHeaderProbe(req));
+    d.pending_bootstrap = null;
+    try std.testing.expectEqual(0, d.consensus_range_budget.count);
+    try std.testing.expectEqual(null, try h.f.takeWrite());
+    h.f.enablePeer(BalRetryTestFixture.alternate, 0, head);
+    try std.testing.expectEqual(BalRetryTestFixture.alternate, try d.pickLiveHeaderPeer(req.msg));
+    try std.testing.expectEqual(0, d.consensus_range_budget.count);
+    d.peer_ranges[1] = null;
+    try std.testing.expectEqual(BalRetryTestFixture.old_peer, try d.pickLiveHeaderPeer(req.msg));
+    try std.testing.expectError(error.NoCandidatePeer, d.pickLiveHeaderPeer(req.msg));
+    h.f.enablePeer(BalRetryTestFixture.alternate, 0, head);
+    try std.testing.expectEqual(BalRetryTestFixture.alternate, try d.pickLiveHeaderPeer(req.msg));
+    try std.testing.expectEqual(1, d.consensus_range_budget.count);
+}
 
 test "current head header hedge real owner avoids silent fifteen second probe with exact state" {
     {
