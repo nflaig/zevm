@@ -57,6 +57,24 @@ const near_head_header_hedge_after: std.Io.Duration = .fromSeconds(1);
 // rather than waiting another slot behind the previous target's allowance.
 const header_hedge_interval: std.Io.Duration = .fromSeconds(1);
 
+const slow_bal_threshold: std.Io.Duration = .fromSeconds(1);
+
+fn slowBalPhases(marks: [10]std.Io.Timestamp) ?[9]i64 {
+    if (marks[0].durationTo(marks[9]).toNanoseconds() < slow_bal_threshold.toNanoseconds()) return null;
+    var ms: [9]i64 = undefined;
+    for (&ms, 0..) |*elapsed, i| elapsed.* = marks[i].durationTo(marks[i + 1]).toMilliseconds();
+    return ms;
+}
+
+test "slow BAL phases include writer wait and post-commit snapshot time" {
+    var marks: [10]std.Io.Timestamp = undefined;
+    for (&marks, [_]i96{ 0, 100, 110, 510, 790, 800, 820, 860, 861, 999 }) |*mark, ms|
+        mark.* = .fromNanoseconds(ms * std.time.ns_per_ms);
+    try std.testing.expect(slowBalPhases(marks) == null);
+    marks[9] = .fromNanoseconds(std.time.ns_per_s);
+    try std.testing.expectEqualSlices(i64, &.{ 100, 10, 400, 280, 10, 20, 40, 1, 139 }, &slowBalPhases(marks).?);
+}
+
 const log = std.log.scoped(.downloader);
 
 pub const Downloader = struct {
@@ -2743,12 +2761,14 @@ pub const Downloader = struct {
     // Scratch lives through trie persistence, undo capture and checkpoint commit.
     // MDBX and retained snapshots must never borrow these temporary bytes.
     fn applyBalWithScratch(self: *Self, bal: types.BlockAccessLists, allocator: std.mem.Allocator) !void {
+        const block_number = self.state_heal.?.next_pivot.number;
         const txn_start = std.Io.Timestamp.now(self.io, .awake);
         var owned: kv.OwnedTransaction = .{ .txn = try self.eth_db.kv_store.transaction_rw() };
         defer owned.deinit();
+        const opened = std.Io.Timestamp.now(self.io, .awake);
         const txn = owned.txn;
 
-        const parent = try self.eth_db.readHeader(self.state_heal.?.next_pivot.number - 1) orelse unreachable;
+        const parent = try self.eth_db.readHeader(block_number - 1) orelse unreachable;
         const publish_shadow = self.shadow_snapshots != null and self.state.?.phase == .catchup;
         if (publish_shadow) {
             const checkpoint = try @import("../db/snapshot.zig").readCheckpoint(self.eth_db.kv_store, txn, allocator) orelse return error.StateNotReady;
@@ -2764,7 +2784,9 @@ pub const Downloader = struct {
             null;
 
         const hashed = try types.HashedBlockAccessLists.init(allocator, bal);
+        const prepared = std.Io.Timestamp.now(self.io, .awake);
         const previous = if (publish_shadow) try undo.capture(self.eth_db, txn, allocator, parent, hashed) else null;
+        const captured = std.Io.Timestamp.now(self.io, .awake);
         for (hashed.changes, hashed.account_hashes, hashed.slot_hashes) |changes, addr_hash, slot_hashes| {
             if (changes.readOnly()) continue;
             if (!self.isAccountFetched(addr_hash)) continue;
@@ -2801,8 +2823,11 @@ pub const Downloader = struct {
             } else try self.eth_db.deleteAccount(txn, addr_hash);
         }
 
+        const applied = std.Io.Timestamp.now(self.io, .awake);
+        var hashed_root = applied;
         if (account_trie) |*at| {
             const root = try at.rootHash();
+            hashed_root = std.Io.Timestamp.now(self.io, .awake);
             const expected_root = self.state_heal.?.next_pivot.state_root;
             std.debug.assert(self.state_heal.?.stale_storage_roots.count() == 0);
             if (!std.meta.eql(root, expected_root)) {
@@ -2815,6 +2840,7 @@ pub const Downloader = struct {
             }
             try self.eth_db.commitAccountTrieNodes(txn, &account_collector);
         } else if (publish_shadow) return error.StateNotReady;
+        const persisted = std.Io.Timestamp.now(self.io, .awake);
 
         if (previous) |record| try undo.save(self.eth_db.kv_store, txn, allocator, self.state_heal.?.next_pivot, record);
         if (publish_shadow) try snapshots_db.writeCheckpoint(
@@ -2824,9 +2850,24 @@ pub const Downloader = struct {
             self.state_heal.?.next_pivot,
         );
 
+        const checkpointed = std.Io.Timestamp.now(self.io, .awake);
         try self.commitTxn(&owned, "bal", txn_start);
+        const committed = std.Io.Timestamp.now(self.io, .awake);
         // Retained headers outlive the per-block scratch mapping.
         if (publish_shadow) try self.shadow_snapshots.?.publish(self.allocator);
+
+        // BAL application runs on the ETH event loop. Attribute long pauses
+        // once per completed block, outside the write transaction. Commit
+        // timing alone omits preimage reads, trie work and snapshot publication.
+        const end = std.Io.Timestamp.now(self.io, .awake);
+        if (slowBalPhases(.{ txn_start, opened, prepared, captured, applied, hashed_root, persisted, checkpointed, committed, end })) |ms| {
+            log.warn("slow_bal block={} accounts={} published={} total_ms={} open_ms={} prepare_ms={} capture_ms={} update_ms={} root_ms={} persist_ms={} checkpoint_ms={} commit_ms={} publish_ms={}", .{
+                block_number, bal.len, publish_shadow, txn_start.durationTo(end).toMilliseconds(),
+                ms[0],        ms[1],   ms[2],          ms[3],
+                ms[4],        ms[5],   ms[6],          ms[7],
+                ms[8],
+            });
+        }
     }
 
     fn isAccountFetched(self: *Self, account_hash: [32]u8) bool {
