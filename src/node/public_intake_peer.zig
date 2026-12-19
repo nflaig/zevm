@@ -87,9 +87,10 @@ pub const Driver = struct {
             s.blob_requested, s.blob_queued, s.blob_ready, s.blob_failed, s.blob_sink_full, s.blob_inventory_drops, s.blob_request_rate_drops, s.blob_frame_rate_drops,
         });
         if (self.source.sink.blobs) |sink| {
-            if (sink.can_burst != null) log.info("public_blob_burst_stats extra_requests={} extra_ready={} extra_wait_ms_total={}", .{
-                s.blob_extra_requests, s.blob_extra_ready, s.blob_extra_wait_ms,
+            log.info("public_blob_burst_stats enabled={} advertiser_slots={} small_ready={} small_wait_ms_total={} large_ready={} large_wait_ms_total={} extra_requests={} extra_ready={} extra_wait_ms_total={} extra_sink_full={} extra_failed={} extra_timeouts={}", .{
+                sink.can_burst != null, self.source.blob_advertisers.count(), s.blob_small_ready, s.blob_small_wait_ms, s.blob_large_ready, s.blob_large_wait_ms, s.blob_extra_requests, s.blob_extra_ready, s.blob_extra_wait_ms, s.blob_extra_sink_full, s.blob_extra_failed, s.blob_extra_timeouts,
             });
+            self.source.blob_advertisers = .empty;
         }
     }
 
