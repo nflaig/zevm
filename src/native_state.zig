@@ -36,8 +36,9 @@ pub const Stamp = struct { block_hash: Hash, state_root: Hash, block_number: u64
 pub const NodeQuery = struct { owner: ?u160 = null, path: []const u8, expected_hash: Hash };
 
 pub const NodeCacheOptions = struct {
-    /// With Zig 0.17 this still reserves the same 65,536 buckets as 32K.
-    pub const entry_limit = 48 * 1024;
+    /// The 96K setting reserves 131,072 metadata buckets in Zig 0.17.
+    /// Callers opting in must budget for this separately from cached bytes.
+    pub const entry_limit = 96 * 1024;
 
     max_entries: u32 = 4096,
     /// RLP bytes only; metadata is separately bounded by max_entries. Zero
