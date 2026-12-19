@@ -30,6 +30,12 @@ pub const max_pending_blobs = 128;
 pub const max_pending_blobs_per_peer = 32;
 const verification_timeout_ms = 10000;
 const blob_retry_ms = 250;
+// A second blob alone would push the wrapper past this conservative cutoff.
+// Never trust this hint for validation. blobResponse checks the exact length.
+const burst_wrapper_bytes = Handoff.BlobSink.burst_wrapper_bytes;
+const blob_request_rate = 2;
+const baseline_burst = 2;
+const combined_burst = 6;
 // One paced second chance for an ordinary response dropped *locally*.
 // The original pending TTL, peer epoch and all wire/crypto quotas still apply.
 const sink_retry_ms = 50;
@@ -115,6 +121,7 @@ pub const Request = struct {
     count: usize = 0,
     deadline_ms: i64,
     blob: bool = false,
+    extra_credit: bool = false,
 };
 const Advertisement = struct { peer: Peer, kind: u8, size: u32, available_ms: i64 = std.math.minInt(i64) };
 const Pending = struct {
@@ -131,7 +138,7 @@ const Pending = struct {
     sink_retry_used: bool = false,
     sink_retry_in_flight: bool = false,
 };
-const Verification = struct { hash: Hash, deadline_ms: i64 };
+const Verification = struct { hash: Hash, deadline_ms: i64, announced_ms: i64, small: bool, extra: bool };
 pub const Stats = struct {
     announced: u64 = 0,
     duplicate: u64 = 0,
@@ -156,6 +163,16 @@ pub const Stats = struct {
     backoff_skips: u64 = 0,
     blob_inventory_drops: u64 = 0,
     blob_requested: u64 = 0,
+    blob_extra_requests: u64 = 0,
+    blob_extra_ready: u64 = 0,
+    blob_extra_wait_ms: u64 = 0,
+    blob_extra_sink_full: u64 = 0,
+    blob_extra_failed: u64 = 0,
+    blob_extra_timeouts: u64 = 0,
+    blob_small_ready: u64 = 0,
+    blob_small_wait_ms: u64 = 0,
+    blob_large_ready: u64 = 0,
+    blob_large_wait_ms: u64 = 0,
     blob_queued: u64 = 0,
     blob_ready: u64 = 0,
     blob_failed: u64 = 0,
@@ -177,6 +194,10 @@ pub const Intake = struct {
     signature_budget: Bucket = .{},
     blob_byte_budget: Bucket = .{},
     blob_request_budget: Bucket = .{},
+    blob_combined_budget: Bucket = .{},
+    /// Unique advertising peer slots since the previous report. Reconnects
+    /// on the same slot coalesce. No peer identities leave the intake.
+    blob_advertisers: std.StaticBitSet(max_peer_slots) = .empty,
     verifications: [max_blob_verifications]?Verification = @splat(null),
     peer_work: [max_peer_slots]PeerWork = @splat(.{}),
 
@@ -221,6 +242,7 @@ pub const Intake = struct {
                 self.stats.unsupported += 1;
                 continue;
             }
+            if (kind == 3) self.blob_advertisers.set(peer.index);
             if (self.known(tx_hash, now)) {
                 self.stats.duplicate += 1;
                 continue;
@@ -301,6 +323,20 @@ pub const Intake = struct {
         for ([_]bool{ false, true }) |blob| {
             if (blob and (!self.blobsAvailable() or blob_outstanding >= max_blob_requests or
                 verifying + blob_outstanding >= max_blob_verifications)) continue;
+            var extra = false;
+            if (blob) {
+                if (self.sink.blobs.?.can_burst) |spare| {
+                    self.blob_request_budget.replenish(now, blob_request_rate, baseline_burst);
+                    self.blob_combined_budget.replenish(now, blob_request_rate, combined_burst);
+                    if (self.blob_request_budget.milli_tokens < 1000) {
+                        // Only borrow a single idle turn. Never overlap it with
+                        // another blob reply, an unverified job or a reservation.
+                        if (verifying + blob_outstanding != 0 or self.blob_combined_budget.milli_tokens < 1000 or
+                            !self.hasSmallBlobOnly(now) or !spare(self.sink.blobs.?.context, now)) continue;
+                        extra = true;
+                    }
+                }
+            }
             for (self.pending.values()) |entry| {
                 if (entry.requested != null or entry.verifying or now >= entry.expires_ms or now < entry.retry_after_ms) continue;
                 for (entry.peers) |optional_peer| {
@@ -313,14 +349,16 @@ pub const Intake = struct {
                         continue;
                     }
                     if (self.peerBusy(peer)) continue;
-                    if (blob and !self.reserveBlobRequest(peer, now)) continue;
-                    var request: Request = .{ .id = id, .peer = peer, .deadline_ms = now +| request_timeout_ms, .blob = blob };
+                    if (extra and advertisement.size > burst_wrapper_bytes) continue;
+                    if (blob and !self.reserveBlobRequest(peer, now, extra)) continue;
+                    var request: Request = .{ .id = id, .peer = peer, .deadline_ms = now +| request_timeout_ms, .blob = blob, .extra_credit = extra };
                     var bytes: usize = 0;
                     for (self.pending.keys(), self.pending.values()) |tx_hash, *candidate| {
                         if (candidate.requested != null or candidate.verifying or now >= candidate.expires_ms or now < candidate.retry_after_ms) continue;
                         const item = getAdvertisement(candidate, peer) orelse continue;
                         if (now < item.available_ms) continue;
                         if ((item.kind == 3) != blob) continue;
+                        if (extra and item.size > burst_wrapper_bytes) continue;
                         if (request.count == (if (blob) @as(usize, 1) else max_request_hashes) or bytes + item.size > max_message_bytes) break;
                         request.hashes[request.count] = tx_hash;
                         request.announced[request.count] = .{ .kind = item.kind, .size = item.size, .at_ms = candidate.first_seen_ms };
@@ -335,6 +373,7 @@ pub const Intake = struct {
                     self.requests[slot] = request;
                     self.stats.requested += request.count;
                     if (blob) self.stats.blob_requested += 1;
+                    if (extra) self.stats.blob_extra_requests += 1;
                     return request;
                 }
             }
@@ -495,15 +534,38 @@ pub const Intake = struct {
         return sink.available(sink.context);
     }
 
-    fn reserveBlobRequest(self: *Intake, peer: Peer, now: i64) bool {
+    /// Keep a larger pending wrapper ahead of any optional work. Reader
+    /// hints are advisory. A stale or incorrect size can only defer extras.
+    fn hasSmallBlobOnly(self: *const Intake, now: i64) bool {
+        var small = false;
+        for (self.pending.values()) |entry| {
+            if (entry.requested != null or entry.verifying or now >= entry.expires_ms or now < entry.retry_after_ms) continue;
+            for (entry.peers) |optional| {
+                const ad = optional orelse continue;
+                if (ad.kind != 3 or now < ad.available_ms or now < self.peer_work[ad.peer.index].retry_after_ms) continue;
+                if (ad.size > burst_wrapper_bytes) return false;
+                small = true;
+            }
+        }
+        return small;
+    }
+
+    fn reserveBlobRequest(self: *Intake, peer: Peer, now: i64, extra: bool) bool {
         const local = &self.peer_work[peer.index].blob_requests;
-        self.blob_request_budget.replenish(now, 2, 2);
+        const combined = self.sink.blobs.?.can_burst != null;
+        self.blob_request_budget.replenish(now, blob_request_rate, baseline_burst);
+        if (combined) self.blob_combined_budget.replenish(now, blob_request_rate, combined_burst);
         local.replenish(now, 1, 1);
-        if (self.blob_request_budget.milli_tokens < 1000 or local.milli_tokens < 1000) {
+        if ((!extra and self.blob_request_budget.milli_tokens < 1000) or
+            (combined and self.blob_combined_budget.milli_tokens < 1000) or local.milli_tokens < 1000)
+        {
             self.stats.blob_request_rate_drops += 1;
             return false;
         }
-        self.blob_request_budget.milli_tokens -= 1000;
+        // Every request, including every baseline request, charges the same
+        // combined budget. Extra requests never consume the baseline credit.
+        if (combined) self.blob_combined_budget.milli_tokens -= 1000;
+        if (!extra) self.blob_request_budget.milli_tokens -= 1000;
         local.milli_tokens -= 1000;
         return true;
     }
@@ -540,6 +602,7 @@ pub const Intake = struct {
             .frame_received_wall_ms = receipt.wall_ms,
         })) {
             self.stats.blob_sink_full += 1;
+            if (request.extra_credit) self.stats.blob_extra_sink_full +|= 1;
             // The peer supplied its response correctly; preserve its metadata
             // after request release and pace a bounded retry under local load.
             if (self.pending.getPtr(frame.hash)) |entry| {
@@ -548,7 +611,7 @@ pub const Intake = struct {
             }
             return;
         }
-        self.verifications[free.?] = .{ .hash = frame.hash, .deadline_ms = receipt.mono_ms +| verification_timeout_ms };
+        self.verifications[free.?] = .{ .hash = frame.hash, .deadline_ms = receipt.mono_ms +| verification_timeout_ms, .announced_ms = request.announced[0].at_ms, .small = bytes.len <= burst_wrapper_bytes, .extra = request.extra_credit };
         if (self.pending.getPtr(frame.hash)) |entry| entry.verifying = true;
         self.stats.blob_queued += 1;
         self.peer_work[request.peer.index].timeouts = 0;
@@ -572,12 +635,27 @@ pub const Intake = struct {
                 self.seen.putAssumeCapacity(item.hash, now +| seen_lifetime_ms);
                 _ = self.pending.swapRemove(item.hash);
                 self.stats.blob_ready += 1;
+                const wait_ms: u64 = @intCast(@max(0, now -| item.announced_ms));
+                if (item.small) {
+                    self.stats.blob_small_ready +|= 1;
+                    self.stats.blob_small_wait_ms +|= wait_ms;
+                } else {
+                    self.stats.blob_large_ready +|= 1;
+                    self.stats.blob_large_wait_ms +|= wait_ms;
+                }
+                if (item.extra) {
+                    self.stats.blob_extra_ready +|= 1;
+                    self.stats.blob_extra_wait_ms +|= wait_ms;
+                }
             } else {
                 if (self.pending.getPtr(item.hash)) |entry| {
                     entry.verifying = false;
                     entry.retry_after_ms = now +| blob_retry_ms;
                 }
                 self.stats.blob_failed += 1;
+                if (item.extra) {
+                    if (status == .pending) self.stats.blob_extra_timeouts +|= 1 else self.stats.blob_extra_failed +|= 1;
+                }
             }
             optional.* = null;
         }
@@ -677,6 +755,7 @@ pub const Intake = struct {
                 work.retry_after_ms = now +| delay;
                 self.release(i);
                 self.stats.expired_requests += 1;
+                if (req.extra_credit) self.stats.blob_extra_timeouts +|= 1;
             }
         };
         var i: usize = 0;
@@ -2121,6 +2200,10 @@ const BlobQueue = struct {
     bytes: ?[]u8 = null,
     hash: ?Hash = null,
     calls: usize = 0,
+    fn spare(ctx: *anyopaque, _: i64) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.warm and !self.full;
+    }
     fn available(ctx: *anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         return self.warm;
@@ -2452,4 +2535,127 @@ test "ETH71 blob inventory quota cannot be bypassed by an earlier ordinary type 
     try std.testing.expectEqual(1, source.stats.blob_inventory_drops);
     source.disconnect(peer_a);
     try std.testing.expect(source.nextRequest(1, 1).?.blob);
+}
+
+fn announceSizedBlob(a: std.mem.Allocator, intake: *Intake, peer: Peer, tag: u8, size: u32) !void {
+    const ann = try encode(a, .{ @as([]const u8, &.{3}), @as([]const u32, &.{size}), @as([]const Hash, &.{@splat(tag)}) });
+    try intake.announce(a, peer, ann, 0);
+}
+
+fn emptyBlobReply(a: std.mem.Allocator, intake: *Intake, request: Request, now: i64) !void {
+    try std.testing.expect(request.blob and request.count == 1);
+    const reply = try encode(a, .{ request.id, @as([]const rlp.RawValue, &.{}) });
+    try intake.response(a, request.peer, reply, .{ .mono_ms = now });
+}
+
+test "ETH71 blob credits replenish after idle and preserve sustained and concurrent limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 2, 6 }) |burst| {
+        var recorder: Recorder = .{};
+        var queue: BlobQueue = .{ .allocator = std.testing.allocator };
+        defer queue.deinit();
+        var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 560048, .sink = recorder.sink() };
+        defer intake.deinit();
+        intake.sink.blobs = queue.sink();
+        if (burst == 6) intake.sink.blobs.?.can_burst = BlobQueue.spare;
+        for (0..20) |i| try announceSizedBlob(a, &intake, .{ .index = i, .epoch = 1 }, @intCast(i + 1), 150000);
+        queue.warm = false;
+        try std.testing.expect(intake.nextRequest(1, 0) == null);
+        queue.warm = true;
+        for ([_]i64{ 0, 4500 }) |t| {
+            const first = intake.nextRequest(1, t).?;
+            const second = intake.nextRequest(2, t).?;
+            try std.testing.expect(first.peer.index != second.peer.index and !first.extra_credit and !second.extra_credit);
+            try std.testing.expect(intake.nextRequest(3, t) == null);
+            try emptyBlobReply(a, &intake, first, t);
+            try std.testing.expect(intake.nextRequest(3, t) == null);
+            try emptyBlobReply(a, &intake, second, t);
+            queue.full = true;
+            try std.testing.expect(intake.nextRequest(3, t) == null);
+            queue.full = false;
+            for (2..burst) |i| {
+                const extra = intake.nextRequest(i + 1, t).?;
+                try std.testing.expect(extra.extra_credit);
+                try std.testing.expect(intake.nextRequest(90, t) == null);
+                try emptyBlobReply(a, &intake, extra, t);
+            }
+            try std.testing.expect(intake.nextRequest(91, t + 499) == null);
+            const refilled = intake.nextRequest(91, t + 500).?;
+            try std.testing.expect(!refilled.extra_credit);
+            try emptyBlobReply(a, &intake, refilled, t + 500);
+            try std.testing.expect(intake.nextRequest(92, t + 999) == null);
+            try emptyBlobReply(a, &intake, intake.nextRequest(92, t + 1000).?, t + 1000);
+        }
+        try std.testing.expectEqual(2 * (burst + 2), intake.stats.blob_requested);
+        try std.testing.expectEqual(2 * (burst - 2), intake.stats.blob_extra_requests);
+    }
+}
+
+test "ETH71 extra credit skips larger wrappers even on the same peer and respects reconnect pacing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recorder: Recorder = .{};
+    var queue: BlobQueue = .{ .allocator = std.testing.allocator };
+    defer queue.deinit();
+    var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 560048, .sink = recorder.sink() };
+    defer intake.deinit();
+    intake.sink.blobs = queue.sink();
+    intake.sink.blobs.?.can_burst = BlobQueue.spare;
+    for (0..2) |i| {
+        try announceSizedBlob(a, &intake, .{ .index = i, .epoch = 1 }, @intCast(i + 1), 150000);
+        try emptyBlobReply(a, &intake, intake.nextRequest(i + 1, 0).?, 0);
+    }
+    const third: Peer = .{ .index = 3, .epoch = 1 };
+    try announceSizedBlob(a, &intake, third, 3, 300000);
+    try std.testing.expect(intake.nextRequest(3, 0) == null);
+    try announceSizedBlob(a, &intake, third, 4, 150000);
+    try std.testing.expect(intake.nextRequest(3, 0) == null);
+    intake.disconnect(third);
+    try announceSizedBlob(a, &intake, third, 4, 150000);
+    const small = intake.nextRequest(3, 0).?;
+    try std.testing.expect(small.extra_credit);
+    try std.testing.expectEqual(150000, small.announced[0].size);
+    try emptyBlobReply(a, &intake, small, 0);
+    intake.disconnect(third);
+    try announceSizedBlob(a, &intake, .{ .index = 3, .epoch = 2 }, 5, 150000);
+    try std.testing.expect(intake.nextRequest(4, 499) == null);
+    try std.testing.expect(intake.nextRequest(4, 999) == null);
+    try announceSizedBlob(a, &intake, .{ .index = 4, .epoch = 1 }, 6, 300000);
+    const large = intake.nextRequest(4, 999).?;
+    try std.testing.expect(!large.extra_credit);
+    try std.testing.expectEqual(300000, large.announced[0].size);
+    try std.testing.expectEqual(3, intake.nextRequest(5, 1000).?.peer.index);
+}
+
+test "ETH71 extra request timeout is counted once across duplicate adverts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recorder: Recorder = .{};
+    var queue: BlobQueue = .{ .allocator = std.testing.allocator };
+    defer queue.deinit();
+    var intake: Intake = .{ .allocator = std.testing.allocator, .chain_id = 560048, .sink = recorder.sink() };
+    defer intake.deinit();
+    intake.sink.blobs = queue.sink();
+    intake.sink.blobs.?.can_burst = BlobQueue.spare;
+    for (0..2) |i| {
+        try announceSizedBlob(a, &intake, .{ .index = i, .epoch = 1 }, @intCast(i + 1), 150000);
+        try emptyBlobReply(a, &intake, intake.nextRequest(i + 1, 0).?, 0);
+    }
+    const advertiser: Peer = .{ .index = 2, .epoch = 1 };
+    try announceSizedBlob(a, &intake, advertiser, 3, 150000);
+    try announceSizedBlob(a, &intake, advertiser, 3, 300000);
+    const small = intake.nextRequest(3, 0).?;
+    try std.testing.expect(small.extra_credit and small.count == 1);
+    try std.testing.expectEqual(150000, small.announced[0].size);
+    try std.testing.expectEqual(3, intake.blob_advertisers.count());
+    intake.expire(small.deadline_ms - 1);
+    try std.testing.expectEqual(0, intake.stats.blob_extra_timeouts);
+    intake.expire(small.deadline_ms);
+    intake.expire(small.deadline_ms + 1);
+    try std.testing.expectEqual(1, intake.stats.blob_extra_timeouts);
+    try std.testing.expectEqual(0, intake.stats.blob_extra_ready);
 }
