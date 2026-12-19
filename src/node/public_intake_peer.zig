@@ -86,6 +86,11 @@ pub const Driver = struct {
         log.info("public_blob_intake_stats requested={} queued={} ready={} failed={} sink_full={} inventory_drops={} request_rate_drops={} frame_rate_drops={}", .{
             s.blob_requested, s.blob_queued, s.blob_ready, s.blob_failed, s.blob_sink_full, s.blob_inventory_drops, s.blob_request_rate_drops, s.blob_frame_rate_drops,
         });
+        if (self.source.sink.blobs) |sink| {
+            if (sink.can_burst != null) log.info("public_blob_burst_stats extra_requests={} extra_ready={} extra_wait_ms_total={}", .{
+                s.blob_extra_requests, s.blob_extra_ready, s.blob_extra_wait_ms,
+            });
+        }
     }
 
     fn drain(self: *Driver, a: std.mem.Allocator, now: i64) void {

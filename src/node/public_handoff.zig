@@ -32,6 +32,10 @@ pub const Sink = struct {
 pub const AdmissionStatus = enum { missing, pending, ready };
 pub const BlobStatus = AdmissionStatus;
 pub const BlobSink = struct {
+    /// Optional hint from an idle verifier with spare single-blob capacity.
+    /// No reservation. The receiver still enforces all work and byte limits.
+    /// Called only for an additional request after the baseline is exhausted.
+    can_burst: ?*const fn (*anyopaque, i64) bool = null,
     context: *anyopaque,
     /// True only after trusted KZG settings have been prewarmed and while open.
     available: *const fn (*anyopaque) bool,
