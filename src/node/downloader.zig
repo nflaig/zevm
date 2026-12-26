@@ -76,6 +76,10 @@ pub const Downloader = struct {
     // Initial finalized bootstrap only. A finalized Gloas block may still refer
     // to a Fulu execution parent. Never import it or retry the same hash.
     waiting_prefork_parent: ?[32]u8 = null,
+    fulu_dir: ?[]const u8 = null,
+    waiting_delta: ?[32]u8 = null,
+    delta_retry: ?std.Io.Timestamp = null,
+
     bootstrap_target: ?consensus.Anchor = null,
     consensus_probe: ?[32]u8 = null,
     consensus_probe_generation: u64 = 0,
@@ -287,6 +291,22 @@ pub const Downloader = struct {
             // tick between a target, its headers, its BAL and the next checkpoint.
             if (self.consensus_updates != null) try self.advanceShadowWork();
         }
+    }
+
+    fn preload(self: *const Self) bool {
+        return self.cfg.chain_id == 1 and self.fulu_dir != null;
+    }
+
+    fn headerSlot(self: *const Self, h: types.BlockHeader) !u64 {
+        if (self.preload()) if (h.mainnetFuluSlot()) |slot| return slot;
+        const slot = h.slot_number orelse return error.PostGloasRequired;
+        if (h.block_access_list_hash == null) return error.PostGloasRequired;
+        if (self.cfg.chain_id == 1) {
+            const id = consensus.Identity.mainnet;
+            if (slot < id.firstSlot() or h.timestamp != @as(u128, slot) * 12 + id.genesisTime())
+                return error.PostGloasRequired;
+        }
+        return slot;
     }
 
     fn handleTick(self: *Self) !void {
@@ -810,8 +830,8 @@ pub const Downloader = struct {
         } else if (try branches.state(self.eth_db.kv_store, txn) != null) {
             if (!restart_bootstrap) return error.IncompleteStateCheckpoint;
             const anchor = try self.readConsensusAnchor(txn, arena.allocator()) orelse return error.IncompleteStateCheckpoint;
-            const header = try bootstrap_db.restart(self.eth_db.kv_store, txn, arena.allocator(), anchor.execution_hash);
-            if (header.slot_number.? > anchor.slot) return error.BootstrapBranchMismatch;
+            const header = try bootstrap_db.restartWithTransition(self.eth_db.kv_store, txn, arena.allocator(), anchor.execution_hash, self.preload());
+            if ((try self.headerSlot(header)) > anchor.slot) return error.BootstrapBranchMismatch;
             try owned.commit();
             self.pending_bootstrap = header;
             log.info("shadow cleared incomplete bootstrap at authorized anchor {} hash {x}; awaiting fresh finalized anchor, no state view published", .{ header.number, header.hash() });
@@ -981,7 +1001,7 @@ pub const Downloader = struct {
         }
         const header = headers[0];
         if (!std.meta.eql(header.hash(), expected)) return error.ConsensusHeaderHashMismatch;
-        if (header.block_access_list_hash == null or header.slot_number == null) {
+        if ((header.block_access_list_hash == null or header.slot_number == null) and !(self.preload() and header.mainnetFuluSlot() != null)) {
             if (!self.canWaitForPreforkParent() or req.bootstrap_identity != consensus.Identity.forChain(self.cfg.chain_id) or !preforkHeader(header, req.bootstrap_identity))
                 return error.PostGloasRequired;
             self.free_eth_requests.push(req);
@@ -991,12 +1011,7 @@ pub const Downloader = struct {
             log.info("Awaiting a post-Gloas finalized execution parent: slot={} parent={x}; no state admitted", .{ self.consensus_update.?.anchor.slot, expected });
             return;
         }
-        if (self.cfg.chain_id == 1) {
-            const id = consensus.Identity.mainnet;
-            const slot = header.slot_number.?;
-            if (slot < id.firstSlot() or header.timestamp != @as(u128, slot) * 12 + id.genesisTime())
-                return error.PostGloasRequired;
-        }
+        _ = try self.headerSlot(header);
         self.logConsensusHeader(req, "validation", "valid_winner");
         self.free_eth_requests.push(req);
         // Only a valid decoded current-target header can win. Pending/inflight
@@ -1007,7 +1022,7 @@ pub const Downloader = struct {
 
         if (self.consensus_anchor == null or self.pending_bootstrap != null) {
             const anchor = self.consensus_update.?.anchor;
-            if (!std.meta.eql(anchor.execution_hash, expected) or header.slot_number.? > anchor.slot)
+            if (!std.meta.eql(anchor.execution_hash, expected) or (try self.headerSlot(header)) > anchor.slot)
                 return error.BootstrapBranchMismatch;
             if (self.consensus_anchor) |previous| {
                 if (anchor.slot < previous.slot or (anchor.slot == previous.slot and !std.meta.eql(anchor, previous)))
@@ -1027,7 +1042,7 @@ pub const Downloader = struct {
             var encoded = std.array_list.Managed(u8).init(allocator);
             try rlp.serialize(consensus.Anchor, allocator, anchor, &encoded);
             if (self.pending_bootstrap) |cleared| {
-                try branches.reanchorClearedUnverified(store, txn, allocator, cleared.hash(), header);
+                try branches.reanchorClearedUnverifiedWithTransition(store, txn, allocator, cleared.hash(), header, self.preload());
                 try store.table(txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Upsert);
             } else {
                 try store.table(txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Create);
@@ -1042,7 +1057,7 @@ pub const Downloader = struct {
         } else {
             if (self.shadow_snapshots.?.status().count == 0) {
                 const anchor = self.consensus_update.?.anchor;
-                if (!std.meta.eql(anchor.execution_hash, expected) or header.slot_number.? > anchor.slot)
+                if (!std.meta.eql(anchor.execution_hash, expected) or (try self.headerSlot(header)) > anchor.slot)
                     return error.BootstrapBranchMismatch;
                 const pivot = self.state.?.pivot;
                 if (header.number <= pivot.number or header.number - pivot.number > branches.extension_limit)
@@ -1737,7 +1752,7 @@ pub const Downloader = struct {
         req.header_generation = if (purpose == .consensus) self.consensus_probe_generation else self.header_generation;
         req.header_purpose = purpose;
         req.header_secondary = false;
-        req.bootstrap_identity = if (purpose == .consensus and self.canWaitForPreforkParent()) consensus.Identity.forChain(self.cfg.chain_id) else null;
+        req.bootstrap_identity = if (purpose == .consensus and (self.preload() or self.canWaitForPreforkParent())) consensus.Identity.forChain(self.cfg.chain_id) else null;
         req.id = 0;
         req.peer = invalid_peer;
         req.sent_at = .fromNanoseconds(0);
@@ -1909,10 +1924,10 @@ pub const Downloader = struct {
         const a = arena.allocator();
         const headers = try self.readDownladedHeaders(a, current.number + 1, target.number - current.number);
         const next = headers[headers.len - 1];
-        if (next.slot_number == null or next.slot_number.? > anchor.slot) return error.BootstrapBranchMismatch;
+        if ((try self.headerSlot(next)) > anchor.slot) return error.BootstrapBranchMismatch;
         var owned: kv.OwnedTransaction = .{ .txn = try self.eth_db.kv_store.transaction_rw() };
         defer owned.deinit();
-        try bootstrap_db.advance(self.eth_db.kv_store, owned.txn, a, current.hash(), anchor.execution_hash, headers);
+        try bootstrap_db.advanceWithTransition(self.eth_db.kv_store, owned.txn, a, current.hash(), anchor.execution_hash, headers, self.preload());
         var encoded = std.array_list.Managed(u8).init(a);
         try rlp.serialize(consensus.Anchor, a, anchor, &encoded);
         try self.eth_db.kv_store.table(owned.txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Upsert);
@@ -2658,10 +2673,67 @@ pub const Downloader = struct {
                 return;
             }
             self.stashSnapRequests();
+            // The first Amsterdam block and every successor must use the peer
+            // BAL committed in that header. Never accept a local substitute.
+            if (self.preload()) {
+                const h = state_heal.next_pivot;
+                _ = try self.headerSlot(h);
+                if (h.block_access_list_hash == null) {
+                    if (!try self.applyFuluDelta(h)) return;
+                    state_heal.bal_requested = true;
+                    state_heal.bal_applied = true;
+                    return;
+                }
+            }
             const bal_req = self.free_eth_requests.pop() orelse return;
             try self.requestRemainingBals(bal_req);
             state_heal.bal_requested = true;
         }
+    }
+
+    /// Private cache populated by the local pre-fork witness replay job.
+    /// No peer input supplies a path. Missing files pause only the heal.
+    /// Existing root checks apply on catch-up and before SNAP publication.
+    fn applyFuluDelta(self: *Self, h: types.BlockHeader) !bool {
+        if (!self.preload() or h.mainnetFuluSlot() == null) return error.InvalidFuluHeader;
+        const hash = h.hash();
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        if (self.waiting_delta) |missing| {
+            if (std.meta.eql(missing, hash) and self.delta_retry.?.durationTo(now).toMilliseconds() < 100) return false;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.rlp", .{ self.fulu_dir.?, std.fmt.bytesToHex(hash, .lower) });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(32 << 20)) catch |err| {
+            if (err != error.FileNotFound) return err;
+            if (self.waiting_delta == null or !std.meta.eql(self.waiting_delta.?, hash))
+                log.info("waiting for mainnet Fulu delta block={} hash={x}", .{ h.number, hash });
+            self.waiting_delta = hash;
+            self.delta_retry = now;
+            return false;
+        };
+        const delta = try parseFuluDelta(a, h, bytes);
+        try self.applyBal(delta);
+        self.waiting_delta = null;
+        return true;
+    }
+
+    fn parseFuluDelta(a: std.mem.Allocator, h: types.BlockHeader, bytes: []const u8) !types.BlockAccessLists {
+        if (h.mainnetFuluSlot() == null or bytes.len <= 100 or !std.mem.eql(u8, bytes[0..4], "FUL1") or
+            !std.mem.eql(u8, bytes[4..36], &h.hash()) or !std.mem.eql(u8, bytes[36..68], &h.parent_hash) or
+            !std.mem.eql(u8, bytes[68..100], &h.state_root)) return error.InvalidFuluDelta;
+        var changes: types.BlockAccessLists = undefined;
+        if (try rlp.deserialize(types.BlockAccessLists, a, bytes[100..], &changes) != bytes.len - 100) return error.InvalidFuluDelta;
+        for (changes, 0..) |change, i| {
+            if ((i > 0 and changes[i - 1].addr >= change.addr) or change.storage_reads.len != 0 or
+                change.balance_changes.len != 1 or change.nonce_changes.len != 1 or change.code_changes.len > 1)
+                return error.InvalidFuluDelta;
+            for (change.storage_changes, 0..) |sc, k| {
+                if (sc.changes.len != 1 or (k > 0 and change.storage_changes[k - 1].key >= sc.key)) return error.InvalidFuluDelta;
+            }
+        }
+        return changes;
     }
 
     fn bootstrapIncomplete(self: *const Self) bool {
@@ -2704,7 +2776,7 @@ pub const Downloader = struct {
             });
             state_heal.bal_hedge_winner = null;
             for (bals) |bal| {
-                if (!std.meta.eql(bal.hash, state_heal.next_pivot.block_access_list_hash.?)) break;
+                if (!std.meta.eql(bal.hash, state_heal.next_pivot.block_access_list_hash orelse return error.PostGloasRequired)) break;
                 std.debug.assert(!state_heal.bal_applied);
                 try self.applyBal(bal.parsed);
                 if (hedged) log.info("BAL retry applied: block {}, request {}, heal_elapsed {}ms", .{

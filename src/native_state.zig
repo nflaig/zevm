@@ -135,6 +135,7 @@ pub const Reader = struct {
     snapshots: *Snapshots,
     mutex: std.Io.Mutex = .init,
     active_leases: usize = 0,
+    mainnet_transition: bool = false,
 
     /// Only Snapshots can authorize a lease: its views are published after the
     /// verified checkpoint and corresponding state commit in one transaction.
@@ -145,7 +146,8 @@ pub const Reader = struct {
         if (self.active_leases == max_leases) return error.NativeStateLeaseLimit;
         const view = try self.snapshots.acquire(parent.block_hash, parent.state_root);
         errdefer view.deinit();
-        if (view.header.slot_number == null or view.header.block_access_list_hash == null) return error.PostGloasRequired;
+        if ((view.header.slot_number == null or view.header.block_access_list_hash == null) and
+            !(self.mainnet_transition and view.header.mainnetFuluSlot() != null)) return error.PostGloasRequired;
         try self.snapshots.io.checkCancel();
         self.active_leases += 1;
         return .{ .owner = self, .view = view };
