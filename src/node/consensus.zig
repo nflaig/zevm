@@ -376,7 +376,7 @@ pub const Tracker = struct {
         // Network I/O does not hold the event publication lock. A delayed
         // refresh cannot overwrite a newer finalized anchor or race publication.
         const changed = try self.installAnchor(anchor);
-        if (self.identity != null) self.identity_admitted = true;
+        if (self.identity != null) self.identity_admitted = !transition or anchor.slot >= Identity.mainnet.firstSlot();
         if (changed)
             log.info("trusted execution anchor: slot {} beacon {x} execution {x}", .{ anchor.slot, anchor.beacon_root, anchor.execution_hash });
     }
@@ -1211,4 +1211,14 @@ test "only verified Fulu mainnet snapshots opt in to preloading" {
         defer a.free(bad);
         try std.testing.expectError(error.UnverifiedConsensusAnchor, anchorForFork(a, bad, root, slot, true));
     }
+}
+
+test "the selected Fulu head and first Gloas attributes agree on the execution parent" {
+    const a = std.testing.allocator;
+    const graph = "{\"data\":{\"extra_data\":{\"head\":{\"block_root\":\"" ++ test_root ++ "\",\"payload_status\":\"full\"}},\"fork_choice_nodes\":[{\"slot\":\"16179199\",\"block_root\":\"" ++ test_root ++ "\",\"payload_status\":\"full\",\"validity\":\"valid\",\"execution_block_hash\":\"" ++ test_parent ++ "\",\"extra_data\":{\"execution_optimistic\":false}}]}}";
+    const attrs = try std.mem.replaceOwned(u8, a, test_attributes, "125", "16179200");
+    defer a.free(attrs);
+    const head = try targetHead(a, graph, null);
+    try std.testing.expectEqual(Identity.mainnet.firstSlot() - 1, head.slot);
+    try std.testing.expectEqual(head, try targetHead(a, graph, try eventHint(a, .payload_attributes, attrs)));
 }

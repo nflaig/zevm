@@ -94,7 +94,7 @@ pub const Downloader = struct {
     // Initial finalized bootstrap only. A finalized Gloas block may still refer
     // to a Fulu execution parent. Never import it or retry the same hash.
     waiting_prefork_parent: ?[32]u8 = null,
-    fulu_dir: ?[]const u8 = null,
+    fulu_dir: ?std.Io.Dir = null,
     waiting_delta: ?[32]u8 = null,
     delta_retry: ?std.Io.Timestamp = null,
 
@@ -832,6 +832,7 @@ pub const Downloader = struct {
         defer arena.deinit();
         const checkpoint = try snapshots_db.readCheckpoint(self.eth_db.kv_store, txn, arena.allocator());
         if (checkpoint) |header| {
+            if (self.cfg.chain_id == 1) _ = try self.headerSlot(header);
             // Existing transactional branch metadata supersedes the old append-only
             // header files. Old prototypes can initialize only at their checkpoint;
             // they cannot invent undo history preceding it.
@@ -1086,10 +1087,34 @@ pub const Downloader = struct {
         }
     }
 
+    /// The local helper follows canonical Fulu blocks. It may never produce
+    /// a delta for a displaced head. Reset only the unexecuted header lead,
+    /// never a verified account or a finalized partial bootstrap.
+    fn abandonMissingDelta(self: *Self) !void {
+        const missing = self.waiting_delta orelse return;
+        const heal = if (self.state_heal) |*h| h else return;
+        if (self.state.?.phase != .catchup or self.bootstrapIncomplete() or heal.bal_requested or
+            !std.meta.eql(missing, heal.next_pivot.hash())) return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const store = self.eth_db.kv_store;
+        var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
+        defer owned.deinit();
+        const checkpoint = try snapshots_db.readCheckpoint(store, owned.txn, arena.allocator()) orelse return error.StateNotReady;
+        if (!std.meta.eql(checkpoint.hash(), heal.next_pivot.parent_hash)) return error.StateCheckpointBranchMismatch;
+        try branches.select(store, owned.txn, arena.allocator(), checkpoint, &.{});
+        try owned.commit();
+        self.state.?.pivot = checkpoint;
+        heal.stale_storage_roots.deinit(self.allocator);
+        self.state_heal = null;
+        self.waiting_delta = null;
+    }
+
     fn selectConsensusTarget(self: *Self, header: types.BlockHeader) !void {
         const hash = header.hash();
-        const head = try self.eth_db.head();
         if (std.meta.eql(self.syncTarget().hash, hash)) return;
+        try self.abandonMissingDelta();
+        const head = try self.eth_db.head();
         self.cancelHeaderRequests(.chain);
         self.header_generation = std.math.add(u64, self.header_generation, 1) catch return error.HeaderGenerationExhausted;
         try self.clearDownloadedHeaders();
@@ -2693,7 +2718,7 @@ pub const Downloader = struct {
             self.stashSnapRequests();
             // The first Amsterdam block and every successor must use the peer
             // BAL committed in that header. Never accept a local substitute.
-            if (self.preload()) {
+            if (self.cfg.chain_id == 1) {
                 const h = state_heal.next_pivot;
                 _ = try self.headerSlot(h);
                 if (h.block_access_list_hash == null) {
@@ -2710,6 +2735,7 @@ pub const Downloader = struct {
     }
 
     /// Private cache populated by the local pre-fork witness replay job.
+    /// The writer fsyncs a temporary file before same-directory atomic rename.
     /// No peer input supplies a path. Missing files pause only the heal.
     /// Existing root checks apply on catch-up and before SNAP publication.
     fn applyFuluDelta(self: *Self, h: types.BlockHeader) !bool {
@@ -2722,8 +2748,8 @@ pub const Downloader = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const path = try std.fmt.allocPrint(a, "{s}/{s}.rlp", .{ self.fulu_dir.?, std.fmt.bytesToHex(hash, .lower) });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(32 << 20)) catch |err| {
+        const path = try std.fmt.allocPrint(a, "{s}.rlp", .{std.fmt.bytesToHex(hash, .lower)});
+        const bytes = self.fulu_dir.?.readFileAlloc(self.io, path, a, .limited(32 << 20)) catch |err| {
             if (err != error.FileNotFound) return err;
             if (self.waiting_delta == null or !std.meta.eql(self.waiting_delta.?, hash))
                 log.info("waiting for mainnet Fulu delta block={} hash={x}", .{ h.number, hash });
@@ -2787,6 +2813,11 @@ pub const Downloader = struct {
 
     fn handleBals(self: *Self, req: *Request(eth.Message), outcome: anyerror!ValidationOutcome) !void {
         if (self.state_heal) |*state_heal| {
+            // An obsolete peer response can outlive a branch selection.
+            if (state_heal.next_pivot.block_access_list_hash == null or state_heal.bal_applied) {
+                self.free_eth_requests.push(req);
+                return;
+            }
             const bals: []VerifiedBal = if (outcome) |result| result.bals else |_| &.{};
             const hedged = state_heal.bal_hedge_winner == req.id;
             if (hedged) log.info("BAL retry decoded: block {}, request {}, lists {}, outcome {s}", .{
@@ -6493,9 +6524,8 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     const a = f.arena.allocator();
     f.cfg = @import("config.zig").mainnet_config;
     const d = &f.downloader;
-    var path: [1024]u8 = undefined;
-    const len = try f.dir.dir.realPathFile(io, "db", &path);
-    d.fulu_dir = path[0..len];
+    d.fulu_dir = try f.dir.dir.openDir(io, "db", .{});
+    defer d.fulu_dir.?.close(io);
     var h = @import("config.zig").hoodi_config.genesis_header;
     h.number = 24000000;
     h.timestamp = consensus.Identity.mainnet.forkTime() - 24;
@@ -6514,6 +6544,22 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     d.free_snap_requests.push(d.pending_snap_requests.pop().?);
     try d.hashTrie(null, h.state_root);
     try d.publishHashedState(h);
+    // A verified checkpoint still needs explicit transition admission on restart.
+    var again = try Downloader.init(io, a, &f.cfg, &f.db, &f.eth_provider, &f.snap_provider);
+    defer again.task_group.cancel(io);
+    var restored: snapshots_db.Snapshots = .{ .io = io, .store = &f.store };
+    defer restored.deinit();
+    try std.testing.expectError(error.PostGloasRequired, again.enableShadow(&restored, true));
+    again.fulu_dir = d.fulu_dir;
+    try again.enableShadow(&restored, true);
+    const native = @import("../native_state.zig");
+    var reader: native.Reader = .{ .eth = &f.db, .snapshots = &restored };
+    defer reader.deinit();
+    const parent: native.Parent = .{ .block_hash = h.hash(), .state_root = h.state_root };
+    try std.testing.expectError(error.PostGloasRequired, reader.acquire(parent));
+    reader.mainnet_transition = true;
+    var lease = try reader.acquire(parent);
+    lease.deinit();
     d.state.?.phase = .catchup;
     d.state.?.account_fetch_head = std.math.maxInt(u256);
     var child = h;
@@ -6525,7 +6571,30 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     first.timestamp += 12;
     first.parent_hash = child.hash();
     first.slot_number = slot + 2;
-    first.block_access_list_hash = @splat(3);
+    var value = types.EmptyAccount;
+    value.balance = 1234000000000;
+    var updated = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    try updated.updateUnsorted(&.{types.keccakOfU160(1)}, &.{value});
+    first.state_root = try updated.rootHash();
+    var balances = [_]types.BalanceChange{.{ .index = 1, .balance = value.balance }};
+    var changes = [_]types.AccountChanges{.{ .addr = 1, .storage_changes = &.{}, .storage_reads = &.{}, .balance_changes = &balances, .nonce_changes = &.{}, .code_changes = &.{} }};
+    var encoded = std.array_list.Managed(u8).init(a);
+    try rlp.serialize(types.BlockAccessLists, a, &changes, &encoded);
+    first.block_access_list_hash = @splat(0);
+    std.crypto.hash.sha3.Keccak256.hash(encoded.items, &first.block_access_list_hash.?, .{});
+    const range = d.free_eth_requests.pop().?;
+    range.msg = .{ .get_block_headers = .{ .range = .{ .origin = .{ .hash = first.hash() }, .amount = 3 } } };
+    range.header_purpose = .chain;
+    range.bootstrap_identity = null;
+    var raws: [3]rlp.RawValue = undefined;
+    for ([_]types.BlockHeader{ first, child, h }, &raws) |item, *raw| {
+        var bytes = std.array_list.Managed(u8).init(a);
+        try rlp.serialize(types.BlockHeader, a, item, &bytes);
+        raw.* = .{ .value = bytes.items };
+    }
+    const checked = try Downloader.validateHeaderResponse(a, range, .{ .request_id = 0, .rlps = &raws });
+    try std.testing.expectEqual(h.hash(), checked.headers.headers[0].hash());
+    d.free_eth_requests.push(range);
     {
         var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
         defer owned.deinit();
@@ -6536,6 +6605,20 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     try d.advanceStateHeal();
     try std.testing.expect(!d.state_heal.?.bal_requested);
     try std.testing.expectError(error.StateViewUnavailable, f.views.acquire(child.hash(), child.state_root));
+    var stale = [_]VerifiedBal{.{ .hash = @splat(1), .parsed = &.{} }};
+    try d.handleBals(d.free_eth_requests.pop().?, .{ .bals = &stale });
+    try d.handleBals(d.free_eth_requests.pop().?, error.NoResponse);
+    try std.testing.expect(d.pending_eth_requests.empty());
+    try d.abandonMissingDelta();
+    try std.testing.expectEqual(null, d.state_heal);
+    try std.testing.expectEqual(h.hash(), (try f.db.head()).hash);
+    {
+        var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
+        defer owned.deinit();
+        try branches.select(&f.store, owned.txn, a, h, &.{ child, first });
+        try owned.commit();
+    }
+    try std.testing.expect(try d.startStateHeal(h, first));
     var framed = std.array_list.Managed(u8).init(a);
     try framed.appendSlice("FUL1");
     try framed.appendSlice(&child.hash());
@@ -6554,5 +6637,10 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     try d.advanceStateHeal();
     const req = d.pending_eth_requests.pop().?;
     try std.testing.expectEqual(first.hash(), req.msg.get_block_access_list.hashes[0]);
-    d.free_eth_requests.push(req);
+    var bal_raw = [_]rlp.RawValue{.{ .value = encoded.items }};
+    const validated = try Downloader.validateBal(a, .{ .request_id = req.id, .rlps = &bal_raw });
+    try d.handleBals(req, validated);
+    const fork_view = try f.views.acquire(first.hash(), first.state_root);
+    defer fork_view.deinit();
+    try std.testing.expectEqual(first.state_root, fork_view.header.state_root);
 }

@@ -48,6 +48,7 @@ pub const BuilderOptions = struct {
     blobs: bool,
     output_dir: ?[]const u8,
     every_slots: u16 = 1,
+    mainnet_transition: bool = false,
 };
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
 
@@ -395,6 +396,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
             .blobs = opts.builder_blobs,
             .output_dir = opts.builder_output_dir,
             .every_slots = opts.builder_every_slots,
+            .mainnet_transition = opts.shadow_fulu_dir != null,
         });
     }
     defer if (comptime Builder != void) {
@@ -408,7 +410,8 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     }
     var public_driver: public_intake_peer.Driver = .{ .source = &public_source, .provider = &ethproto };
     if (opts.public_intake_observer or opts.native_builder) downloader.public_intake = &public_driver;
-    downloader.fulu_dir = opts.shadow_fulu_dir;
+    if (opts.shadow_fulu_dir) |path| downloader.fulu_dir = try std.Io.Dir.cwd().openDir(init.io, path, .{});
+    defer if (downloader.fulu_dir) |dir| dir.close(init.io);
     if (opts.shadow_state) try downloader.enableShadow(&snapshots, opts.shadow_beacon_url != null);
     var shadow_api: ShadowApi = .{ .snapshots = &snapshots, .eth = &eth_db };
     defer shadow_api.deinit(); // RPC futures below are cancelled and joined first.
