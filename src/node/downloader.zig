@@ -232,7 +232,7 @@ pub const Downloader = struct {
     }
 
     pub fn run(self: *Self) !void {
-        const tag = enum(u8) { eth, snap, validated, tick, target, delta };
+        const tag = enum(u8) { eth, snap, validated, delta, tick, target };
         const msg = union(tag) {
             eth: @typeInfo(@TypeOf(eth.Provider.next)).@"fn".return_type.?,
             snap: @typeInfo(@TypeOf(snap.Provider.next)).@"fn".return_type.?,
@@ -1190,6 +1190,9 @@ pub const Downloader = struct {
             const after = self.state_heal orelse break;
             if (before.next_pivot.number == after.next_pivot.number and before.bal_applied == after.bal_applied) break;
         }
+        // A missing delta can abandon the selected lead in this same pass.
+        // Re-probe the existing CL target without waiting for another update.
+        if (self.preload() and self.state_heal == null and self.header == null) try self.advanceConsensusTarget();
         try self.advanceAncestorDownload();
         const update = self.consensus_update orelse return;
         const status = self.shadow_snapshots.?.status();
@@ -1520,6 +1523,7 @@ pub const Downloader = struct {
                 .deadline = primary.deadline,
                 .header_purpose = .consensus,
                 .header_generation = primary.header_generation,
+                .bootstrap_identity = primary.bootstrap_identity,
                 .header_secondary = true,
                 .msg = .{ .get_block_headers = .{ .id = id, .range = primary.msg.get_block_headers.range } },
             };
@@ -6152,9 +6156,12 @@ test "current head header hedge excludes scope and pool pressure without spendin
     try std.testing.expectEqual(0, d.consensus_header_budget.count);
     try std.testing.expectEqual(1, d.inflight_eth_requests.inner.len());
     try std.testing.expectEqual(null, try h.f.takeWrite());
+    d.inflight_eth_requests.inner.first.?.elem.bootstrap_identity = .mainnet;
     d.hedgeConsensusHeader(&h.f.eth_provider, now, mono);
     try std.testing.expectEqual(1, d.consensus_header_budget.count);
     try std.testing.expectEqual(2, d.inflight_eth_requests.inner.len());
+    try std.testing.expectEqual(.mainnet, d.inflight_eth_requests.inner.first.?.elem.bootstrap_identity.?);
+    try std.testing.expectEqual(.mainnet, d.inflight_eth_requests.inner.last.?.elem.bootstrap_identity.?);
     try std.testing.expectEqual(1, try h.f.drainWrites());
 }
 
