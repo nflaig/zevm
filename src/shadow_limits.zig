@@ -8,12 +8,17 @@ pub const database_growth_bytes: isize = 256 << 20;
 
 /// An explicit resource admission limit, never an automatic growth policy.
 pub fn parseDatabaseLimit(shadow_state: bool, requested_gib: ?[]const u8) !isize {
+    return parseNetworkLimit(false, shadow_state, requested_gib);
+}
+
+pub fn parseNetworkLimit(mainnet: bool, shadow_state: bool, requested_gib: ?[]const u8) !isize {
+    const limit: u16 = if (mainnet) 768 else maximum_database_gib;
     if (requested_gib != null and !shadow_state) return error.ShadowStateRequired;
     const gib = if (requested_gib) |raw|
         std.fmt.parseInt(u16, raw, 10) catch return error.InvalidShadowDatabaseLimit
     else
         default_database_gib;
-    if (gib == 0 or gib > maximum_database_gib) return error.InvalidShadowDatabaseLimit;
+    if (gib == 0 or gib > limit) return error.InvalidShadowDatabaseLimit;
     return databaseBytes(isize, gib);
 }
 
@@ -30,6 +35,10 @@ test "shadow database CLI limit preserves defaults and admits explicit bounded s
     try std.testing.expectEqual(@as(isize, 128 << 30), try parseDatabaseLimit(true, "128"));
     try std.testing.expectEqual(@as(isize, 129 << 30), try parseDatabaseLimit(true, "129"));
     try std.testing.expectEqual(@as(isize, 256 << 30), try parseDatabaseLimit(true, "256"));
+    try std.testing.expectEqual(@as(isize, 16 << 30), try parseNetworkLimit(true, true, null));
+    try std.testing.expectEqual(@as(isize, 768 << 30), try parseNetworkLimit(true, true, "768"));
+    try std.testing.expectError(error.InvalidShadowDatabaseLimit, parseNetworkLimit(true, true, "769"));
+    try std.testing.expectError(error.InvalidShadowDatabaseLimit, parseNetworkLimit(false, true, "768"));
     try std.testing.expectEqual(@as(isize, 256 << 20), database_growth_bytes);
 }
 

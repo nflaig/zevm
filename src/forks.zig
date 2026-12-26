@@ -42,6 +42,8 @@ pub const Schedule = struct {
     }
 };
 
+// eth-clients/mainnet Gloas epoch 505600, geth v1.17.12 Amsterdam.
+pub const mainnet_amsterdam_time: u64 = 1800974423;
 pub const mainnet_schedule = Schedule.init(.{
     .Homestead = 1_150_000,
     .DAO = 1_920_000,
@@ -62,6 +64,7 @@ pub const mainnet_schedule = Schedule.init(.{
     .Osaka = 1764798551,
     .BPO1 = 1765290071,
     .BPO2 = 1767747671,
+    .Amsterdam = mainnet_amsterdam_time,
 });
 
 // Forks activated at genesis are omitted, they don't contribute to the fork id.
@@ -250,9 +253,13 @@ test "calculate from genesis" {
     // Last BPO1 block
     try std.testing.expectEqual(Id{ .hash = [4]u8{ 0xcb, 0xa2, 0xa1, 0xc0 }, .next = 1767747671 }, filter.currentId(1767747670, 1767747670));
     // First BPO2 block
-    try std.testing.expectEqual(Id{ .hash = [4]u8{ 0x07, 0xc9, 0x46, 0x2e }, .next = 0 }, filter.currentId(1767747671, 1767747671));
-    // Future BPO2 block
-    try std.testing.expectEqual(Id{ .hash = [4]u8{ 0x07, 0xc9, 0x46, 0x2e }, .next = 0 }, filter.currentId(2000000000, 2000000000));
+    try std.testing.expectEqual(Id{ .hash = [4]u8{ 0x07, 0xc9, 0x46, 0x2e }, .next = mainnet_amsterdam_time }, filter.currentId(1767747671, 1767747671));
+    // Last second before Amsterdam
+    try std.testing.expectEqual(Id{ .hash = [4]u8{ 0x07, 0xc9, 0x46, 0x2e }, .next = mainnet_amsterdam_time }, filter.currentId(25000000, 1800974422));
+    const amsterdam: Id = .{ .hash = .{ 0xb5, 0x80, 0x19, 0xc7 }, .next = 0 };
+    try std.testing.expectEqual(amsterdam, filter.currentId(25000000, 1800974423));
+    try std.testing.expect(filter.check(amsterdam, 0, 0));
+    try std.testing.expect(!filter.check(.{ .hash = .{ 0x07, 0xc9, 0x46, 0x2e }, .next = 0 }, 25000000, 1800974423));
 }
 
 test "encode" {
@@ -447,7 +454,7 @@ test "validation" {
         .{ .head = 20000000, .time = 1668000000, .hash = checksumUpdateBytes(0x9f3d2254, max_u64), .next = 0, .want = false },
         // Local is mainnet Shanghai, remote is random Shanghai.
         .{ .head = 20000000, .time = 1681338455, .hash = checksumBytes(0x12345678), .next = 0, .want = false },
-        // Local is mainnet BPO2, far in the future. Remote announces Gopherium (non existing fork) at
+        // Local is mainnet Amsterdam, far in the future. Remote announces Gopherium (non existing fork) at
         // some future timestamp 8888888888, for itself, but past block for local. Local is incompatible.
         .{ .head = 88888888, .time = 8888888888, .hash = checksumBytes(0x07c9462e), .next = 8888888888, .want = false },
         // Local is mainnet Shanghai. Remote is also in Shanghai, but announces Gopherium (non existing

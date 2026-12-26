@@ -76,7 +76,7 @@ const params = clap.parseParamsComptime(
     \\    --metrics-port <u16>  Prometheus metrics HTTP listening port (default: 6060).
     \\    --peer-cache          Reuse recent outbound signed peers in datadir (requires --shadow-state).
     \\    --shadow-state        Enable exact-parent state witness qualification.
-    \\    --shadow-state-max-db-gib <str> Explicit shadow MDBX cap in GiB (1..256; default 16; requires --shadow-state).
+    \\    --shadow-state-max-db-gib <str> Explicit shadow MDBX cap in GiB (1..256, mainnet up to 768; default 16; requires --shadow-state).
     \\    --shadow-beacon-url <str> Follow a trusted local post-Gloas beacon node (requires --shadow-state).
     \\    --public-intake-observer Observe independent public transaction hashes/times (requires --shadow-state; never feeds construction).
     \\    --native-builder       Run an embedded shadow constructor (requires a combined binary and trusted beacon; never publishes bids).
@@ -140,7 +140,7 @@ const Options = struct {
         const authrpc_port = res.args.@"authrpc-port" orelse 8551;
         const metrics_addr = res.args.@"metrics-addr" orelse "127.0.0.1";
         const metrics_port = res.args.@"metrics-port" orelse 6060;
-        const shadow_database_limit = try shadow_limits.parseDatabaseLimit(res.args.@"shadow-state" != 0, res.args.@"shadow-state-max-db-gib");
+        const shadow_database_limit = try shadow_limits.parseNetworkLimit(network == .mainnet, res.args.@"shadow-state" != 0, res.args.@"shadow-state-max-db-gib");
         if (res.args.@"shadow-beacon-url" != null and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
         if (res.args.@"peer-cache" != 0 and res.args.@"shadow-state" == 0)
@@ -412,7 +412,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     else
         null;
     defer if (tracker) |*t| t.deinit();
-    if (tracker) |*t| t.require_hoodi_identity = opts.config.chain_id == 560048;
+    if (tracker) |*t| t.identity = consensus.Identity.forChain(opts.config.chain_id);
     if (comptime Builder != void) {
         if (builder) |value| tracker.?.attributes_sink = value.attributesSink();
     }
