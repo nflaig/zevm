@@ -97,6 +97,7 @@ pub const Downloader = struct {
     fulu_dir: ?std.Io.Dir = null,
     waiting_delta: ?[32]u8 = null,
     delta_retry: ?std.Io.Timestamp = null,
+    delta_notice: ?std.Io.Timestamp = null,
 
     bootstrap_target: ?consensus.Anchor = null,
     consensus_probe: ?[32]u8 = null,
@@ -165,6 +166,7 @@ pub const Downloader = struct {
         next_pivot: types.BlockHeader,
         target_pivot: types.BlockHeader,
         start_number: u64,
+        selected_generation: u64 = 0,
         started_at: std.Io.Timestamp,
         drain_started_at: ?std.Io.Timestamp = null,
 
@@ -2120,6 +2122,7 @@ pub const Downloader = struct {
                 .target_pivot = target_pivot,
                 .next_pivot = next_pivot,
                 .start_number = cur_pivot.number,
+                .selected_generation = self.header_generation,
                 .started_at = std.Io.Clock.now(.awake, self.io),
                 .drain_started_at = std.Io.Clock.now(.awake, self.io),
             };
@@ -2722,7 +2725,26 @@ pub const Downloader = struct {
                 const h = state_heal.next_pivot;
                 _ = try self.headerSlot(h);
                 if (h.block_access_list_hash == null) {
-                    if (!try self.applyFuluDelta(h)) return;
+                    if (!try self.applyFuluDelta(h)) {
+                        // A newer head can be selected before the first local
+                        // cache miss. Its range cutoff belongs to the old lead.
+                        // Re-probe from the verified checkpoint, even if the
+                        // beacon sends no more heads before activation.
+                        if (self.state.?.phase == .catchup and !self.bootstrapIncomplete() and
+                            state_heal.selected_generation != self.header_generation)
+                        {
+                            try self.abandonMissingDelta();
+                            self.cancelHeaderRequests(.chain);
+                            self.header_generation = try std.math.add(u64, self.header_generation, 1);
+                            try self.clearDownloadedHeaders();
+                            self.header = null;
+                            const cp = self.state.?.pivot;
+                            self.sync_target_mutex.lockUncancelable(self.io);
+                            self.sync_target = .{ .number = cp.number, .hash = cp.hash(), .cutoff_number = cp.number, .cutoff_hash = cp.hash() };
+                            self.sync_target_mutex.unlock(self.io);
+                        }
+                        return;
+                    }
                     state_heal.bal_requested = true;
                     state_heal.bal_applied = true;
                     return;
@@ -2736,7 +2758,7 @@ pub const Downloader = struct {
 
     /// Private cache populated by the local pre-fork witness replay job.
     /// The writer fsyncs a temporary file before same-directory atomic rename.
-    /// No peer input supplies a path. Missing files pause only the heal.
+    /// No peer input supplies a path. A missing file stalls the heal and SNAP.
     /// Existing root checks apply on catch-up and before SNAP publication.
     fn applyFuluDelta(self: *Self, h: types.BlockHeader) !bool {
         if (!self.preload() or h.mainnetFuluSlot() == null) return error.InvalidFuluHeader;
@@ -2751,8 +2773,13 @@ pub const Downloader = struct {
         const path = try std.fmt.allocPrint(a, "{s}.rlp", .{std.fmt.bytesToHex(hash, .lower)});
         const bytes = self.fulu_dir.?.readFileAlloc(self.io, path, a, .limited(32 << 20)) catch |err| {
             if (err != error.FileNotFound) return err;
-            if (self.waiting_delta == null or !std.meta.eql(self.waiting_delta.?, hash))
+            if (self.waiting_delta == null or !std.meta.eql(self.waiting_delta.?, hash)) {
                 log.info("waiting for mainnet Fulu delta block={} hash={x}", .{ h.number, hash });
+                self.delta_notice = now;
+            } else if (self.delta_notice.?.durationTo(now).toSeconds() >= 30) {
+                log.warn("Fulu state sync stalled block={} hash={x} heal_seconds={}", .{ h.number, hash, self.state_heal.?.started_at.durationTo(now).toSeconds() });
+                self.delta_notice = now;
+            }
             self.waiting_delta = hash;
             self.delta_retry = now;
             return false;
@@ -6566,6 +6593,18 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     child.number += 1;
     child.timestamp += 12;
     child.parent_hash = h.hash();
+    var stored = @import("../trie/storage_trie.zig").StorageTrie.init(a);
+    try stored.update(&.{types.keccakOfU256(1)}, &.{7});
+    var contract = types.EmptyAccount;
+    contract.balance = 18;
+    contract.nonce = 1;
+    std.crypto.hash.sha3.Keccak256.hash(&.{0}, &contract.code_hash, .{});
+    contract.storage_hash = try stored.rootHash();
+    var pre = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    var receiver = types.EmptyAccount;
+    receiver.balance = 41;
+    try pre.updateUnsorted(&.{ types.keccakOfU160(2), types.keccakOfU160(3) }, &.{ contract, receiver });
+    child.state_root = try pre.rootHash();
     var first = child;
     first.number += 1;
     first.timestamp += 12;
@@ -6574,7 +6613,7 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     var value = types.EmptyAccount;
     value.balance = 1234000000000;
     var updated = @import("../trie/account_trie.zig").AccountTrie.init(a);
-    try updated.updateUnsorted(&.{types.keccakOfU160(1)}, &.{value});
+    try updated.updateUnsorted(&.{ types.keccakOfU160(1), types.keccakOfU160(2), types.keccakOfU160(3) }, &.{ value, contract, receiver });
     first.state_root = try updated.rootHash();
     var balances = [_]types.BalanceChange{.{ .index = 1, .balance = value.balance }};
     var changes = [_]types.AccountChanges{.{ .addr = 1, .storage_changes = &.{}, .storage_reads = &.{}, .balance_changes = &balances, .nonce_changes = &.{}, .code_changes = &.{} }};
@@ -6609,7 +6648,10 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     try d.handleBals(d.free_eth_requests.pop().?, .{ .bals = &stale });
     try d.handleBals(d.free_eth_requests.pop().?, error.NoResponse);
     try std.testing.expect(d.pending_eth_requests.empty());
-    try d.abandonMissingDelta();
+    // Simulate learning a new target between two local deltas.
+    d.header_generation += 1;
+    d.waiting_delta = null;
+    try d.advanceStateHeal();
     try std.testing.expectEqual(null, d.state_heal);
     try std.testing.expectEqual(h.hash(), (try f.db.head()).hash);
     {
@@ -6624,7 +6666,14 @@ test "mainnet transition authenticates Fulu, pauses on a missing delta and chang
     try framed.appendSlice(&child.hash());
     try framed.appendSlice(&child.parent_hash);
     try framed.appendSlice(&child.state_root);
-    try framed.append(0xc0);
+    // Independent Go encoder fixture with balance, nonce, deployed code
+    // and two storage writes including a zero. The roots are computed above.
+    const wire = "f851ef940000000000000000000000000000000000000002ccc501c3c28007c502c3c28080c0c3c28012c3c28001c3c28000e0940000000000000000000000000000000000000003c0c0c3c28029c3c28080c0";
+    var bytes: [wire.len / 2]u8 = undefined;
+    try framed.appendSlice(try std.fmt.hexToBytes(&bytes, wire));
+    try framed.append(0);
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, child, framed.items));
+    _ = framed.pop();
     try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, h, framed.items));
     try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, first, framed.items));
     const name = try std.fmt.allocPrint(a, "db/{s}.rlp", .{std.fmt.bytesToHex(child.hash(), .lower)});
