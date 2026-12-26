@@ -73,9 +73,9 @@ pub const Downloader = struct {
     consensus_updates: ?*std.Io.Queue(consensus.Update) = null,
     consensus_update: ?consensus.Update = null,
     consensus_anchor: ?consensus.Anchor = null,
-    // Initial Hoodi bootstrap only. A finalized Gloas block may still refer
+    // Initial finalized bootstrap only. A finalized Gloas block may still refer
     // to a Fulu execution parent. Never import it or retry the same hash.
-    hoodi_waiting_parent: ?[32]u8 = null,
+    waiting_prefork_parent: ?[32]u8 = null,
     bootstrap_target: ?consensus.Anchor = null,
     consensus_probe: ?[32]u8 = null,
     consensus_probe_generation: u64 = 0,
@@ -320,7 +320,7 @@ pub const Downloader = struct {
 
     fn handleEth(self: *Self, received: eth.Provider.ParsedMessage) !bool {
         const peer = received.read.peer;
-        if (self.cfg.chain_id == 560048) {
+        if (consensus.Identity.forChain(self.cfg.chain_id) != null) {
             const connection = self.eth_provider.peers[peer.peer_index].info.load(.acquire);
             if (connection.offset == 0 or connection.epoch != peer.peer_epoch) return false;
             if (received.msg == .status) {
@@ -329,7 +329,7 @@ pub const Downloader = struct {
                     if (self.peer_ranges[peer.peer_index]) |range| {
                         if (range.id.peer_epoch == peer.peer_epoch) self.peer_ranges[peer.peer_index] = null;
                     }
-                    self.eth_provider.disconnect(peer, error.IncompatibleHoodiStatus);
+                    self.eth_provider.disconnect(peer, error.IncompatibleStatus);
                     return false;
                 }
             } else {
@@ -606,7 +606,7 @@ pub const Downloader = struct {
             const header = result.headers.headers[0];
             if (!std.meta.eql(header.hash(), req.msg.get_block_headers.range.origin.hash)) return error.ConsensusHeaderHashMismatch;
             if (header.block_access_list_hash == null or header.slot_number == null) {
-                if (!req.header_bootstrap_prefork_wait or !hoodiPreforkHeader(header)) return error.PostGloasRequired;
+                if (!preforkHeader(header, req.bootstrap_identity)) return error.PostGloasRequired;
             }
         }
         return result;
@@ -856,8 +856,8 @@ pub const Downloader = struct {
         self.requestAccountRange(self.free_snap_requests.pop() orelse return error.NoFreeRequest, header.state_root, 0, std.math.maxInt(u256));
     }
 
-    fn canWaitForHoodiParent(self: *Self) bool {
-        return self.cfg.chain_id == 560048 and self.consensus_updates != null and
+    fn canWaitForPreforkParent(self: *Self) bool {
+        return consensus.Identity.forChain(self.cfg.chain_id) != null and self.consensus_updates != null and
             self.consensus_anchor == null and self.pending_bootstrap == null and
             self.shadow_snapshots != null and self.shadow_snapshots.?.status().count == 0 and
             self.state == null and self.header == null and self.state_heal == null;
@@ -866,7 +866,7 @@ pub const Downloader = struct {
     fn desiredConsensusHash(self: *Self) ?[32]u8 {
         const update = self.consensus_update orelse return null;
         if (self.consensus_anchor == null) {
-            if (self.hoodi_waiting_parent) |waiting| {
+            if (self.waiting_prefork_parent) |waiting| {
                 if (std.meta.eql(waiting, update.anchor.execution_hash)) return null;
             }
             return update.anchor.execution_hash;
@@ -982,14 +982,20 @@ pub const Downloader = struct {
         const header = headers[0];
         if (!std.meta.eql(header.hash(), expected)) return error.ConsensusHeaderHashMismatch;
         if (header.block_access_list_hash == null or header.slot_number == null) {
-            if (!req.header_bootstrap_prefork_wait or !self.canWaitForHoodiParent() or !hoodiPreforkHeader(header))
+            if (!self.canWaitForPreforkParent() or req.bootstrap_identity != consensus.Identity.forChain(self.cfg.chain_id) or !preforkHeader(header, req.bootstrap_identity))
                 return error.PostGloasRequired;
             self.free_eth_requests.push(req);
             self.cancelHeaderRequests(.consensus);
             self.consensus_probe = null;
-            self.hoodi_waiting_parent = expected;
-            log.info("Hoodi awaiting a post-Gloas finalized execution parent: slot={} parent={x}; no state admitted", .{ self.consensus_update.?.anchor.slot, expected });
+            self.waiting_prefork_parent = expected;
+            log.info("Awaiting a post-Gloas finalized execution parent: slot={} parent={x}; no state admitted", .{ self.consensus_update.?.anchor.slot, expected });
             return;
+        }
+        if (self.cfg.chain_id == 1) {
+            const id = consensus.Identity.mainnet;
+            const slot = header.slot_number.?;
+            if (slot < id.firstSlot() or header.timestamp != @as(u128, slot) * 12 + id.genesisTime())
+                return error.PostGloasRequired;
         }
         self.logConsensusHeader(req, "validation", "valid_winner");
         self.free_eth_requests.push(req);
@@ -1029,7 +1035,7 @@ pub const Downloader = struct {
             }
             try owned.commit();
             self.consensus_anchor = anchor;
-            self.hoodi_waiting_parent = null;
+            self.waiting_prefork_parent = null;
             self.pending_bootstrap = null;
             try self.startBootstrap(header);
             log.info("shadow anchored bootstrap: beacon slot {}, execution {} hash {x}", .{ anchor.slot, header.number, expected });
@@ -1731,7 +1737,7 @@ pub const Downloader = struct {
         req.header_generation = if (purpose == .consensus) self.consensus_probe_generation else self.header_generation;
         req.header_purpose = purpose;
         req.header_secondary = false;
-        req.header_bootstrap_prefork_wait = purpose == .consensus and self.canWaitForHoodiParent();
+        req.bootstrap_identity = if (purpose == .consensus and self.canWaitForPreforkParent()) consensus.Identity.forChain(self.cfg.chain_id) else null;
         req.id = 0;
         req.peer = invalid_peer;
         req.sent_at = .fromNanoseconds(0);
@@ -3051,8 +3057,9 @@ pub const Downloader = struct {
 // These checks only classify an exact CL-selected initial header. Neither
 // timestamp nor a peer Status authenticates state; SNAP hashing and the existing
 // finalized-anchor/branch checks remain mandatory before a view is published.
-fn hoodiPreforkHeader(header: types.BlockHeader) bool {
-    return header.timestamp < forks.hoodi_amsterdam_time and
+fn preforkHeader(header: types.BlockHeader, identity: ?consensus.Identity) bool {
+    const network = identity orelse return false;
+    return header.timestamp < network.forkTime() and
         header.block_access_list_hash == null and header.slot_number == null;
 }
 
@@ -3102,7 +3109,7 @@ fn Request(comptime msg: type) type {
         header_purpose: HeaderPurpose = .chain,
         header_generation: u64 = 0,
         header_secondary: bool = false,
-        header_bootstrap_prefork_wait: bool = false,
+        bootstrap_identity: ?consensus.Identity = null,
 
         fn lessThan(ctx: void, left: @This(), right: @This()) bool {
             return msg.lessThan(ctx, left.msg, right.msg);
@@ -6070,7 +6077,7 @@ test "current head header hedge sustained head changes do not stall or mint allo
 
 // A fresh isolated MDBX environment: no execution replay, network sockets or
 // trusted state exist before a finalized CL-bound Gloas parent is admitted.
-const HoodiBootstrapTest = struct {
+const BootstrapTest = struct {
     arena: std.heap.ArenaAllocator,
     dir: std.testing.TmpDir,
     store: kv.Store,
@@ -6149,15 +6156,25 @@ const HoodiBootstrapTest = struct {
 };
 
 test "Hoodi fresh bootstrap waits for the first finalized post-Gloas execution parent" {
-    var f: HoodiBootstrapTest = undefined;
+    try checkPreforkWait(.hoodi);
+}
+
+test "mainnet fresh bootstrap waits for the first finalized post-Gloas execution parent" {
+    try checkPreforkWait(.mainnet);
+}
+
+fn checkPreforkWait(network: consensus.Identity) !void {
+    var f: BootstrapTest = undefined;
     try f.init();
     defer f.deinit();
+    if (network == .mainnet) f.cfg = @import("config.zig").mainnet_config;
     const d = &f.downloader;
-    var fulu = f.cfg.genesis_header;
+    // Use the same synthetic Fulu header shape for both networks.
+    var fulu = @import("config.zig").hoodi_config.genesis_header;
     fulu.number = 100;
-    fulu.timestamp = @import("../forks.zig").hoodi_amsterdam_time - 12;
+    fulu.timestamp = network.forkTime() - 12;
     fulu.requests_hash = @splat(2);
-    const request = try f.request(fulu, 4595712);
+    const request = try f.request(fulu, network.firstSlot());
     try f.accept(request, fulu);
     try f.expectUnavailable();
     try std.testing.expectEqual(null, d.consensus_probe);
@@ -6172,12 +6189,12 @@ test "Hoodi fresh bootstrap waits for the first finalized post-Gloas execution p
     }
     var gloas = fulu;
     gloas.number += 1;
-    gloas.timestamp = @import("../forks.zig").hoodi_amsterdam_time;
+    gloas.timestamp = network.forkTime();
     gloas.parent_hash = fulu.hash();
-    gloas.slot_number = 4595712;
+    gloas.slot_number = network.firstSlot();
     gloas.block_access_list_hash = types.empty_root_hash;
     gloas.state_root = types.empty_root_hash;
-    const next = try f.request(gloas, 4595744);
+    const next = try f.request(gloas, network.firstSlot() + 32);
     try f.accept(next, gloas);
     try std.testing.expectEqual(gloas.hash(), d.consensus_anchor.?.execution_hash);
     try std.testing.expectEqual(gloas.hash(), d.state.?.pivot.hash());
@@ -6197,7 +6214,7 @@ test "Hoodi fresh bootstrap waits for the first finalized post-Gloas execution p
 }
 
 test "Hoodi initial parent wait rejects wrong hashes malformed and post-fork headers" {
-    var f: HoodiBootstrapTest = undefined;
+    var f: BootstrapTest = undefined;
     try f.init();
     defer f.deinit();
     const d = &f.downloader;
@@ -6233,9 +6250,9 @@ test "Hoodi initial parent wait rejects wrong hashes malformed and post-fork hea
     const response: eth.BlockHeaders = .{ .request_id = req.id, .rlps = &raws };
     const checked = try Downloader.validateHeaderResponse(f.arena.allocator(), req, response);
     try std.testing.expectEqual(old.hash(), checked.headers.headers[0].hash());
-    req.header_bootstrap_prefork_wait = false;
+    req.bootstrap_identity = null;
     try std.testing.expectError(error.PostGloasRequired, Downloader.validateHeaderResponse(f.arena.allocator(), req, response));
-    req.header_bootstrap_prefork_wait = true;
+    req.bootstrap_identity = .hoodi;
     var malformed = [_]rlp.RawValue{.{ .value = &.{ 0xc1, 0x80 } }};
     if (Downloader.validateHeaderResponse(f.arena.allocator(), req, .{ .request_id = req.id, .rlps = &malformed })) |_| {
         return error.MalformedHeaderAccepted;
@@ -6343,14 +6360,14 @@ test "Hoodi existing checkpoints cannot use the initial parent wait exception" {
     before.slot_number = null;
     h.f.downloader.consensus_update.?.head.hash = before.hash();
     const request = try h.begin();
-    try std.testing.expect(!request.header_bootstrap_prefork_wait);
+    try std.testing.expect(request.bootstrap_identity == null);
     // Even corrupt/stale request metadata cannot relax the owner's live check.
-    request.header_bootstrap_prefork_wait = true;
+    request.bootstrap_identity = .hoodi;
     try std.testing.expect(try h.f.deliverHeader(request.peer, request.id, &.{try h.encodeHeader(before)}));
     const result = try h.f.downloader.validated_responses.getOne(std.testing.io);
     try std.testing.expectError(error.PostGloasRequired, h.f.downloader.handleValidated(result));
     try h.f.downloader.task_group.await(std.testing.io);
-    try std.testing.expectEqual(null, h.f.downloader.hoodi_waiting_parent);
+    try std.testing.expectEqual(null, h.f.downloader.waiting_prefork_parent);
     try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     try std.testing.expectEqual(h.f.parent.hash(), h.f.snapshots.status().headers[0].hash());
 }
