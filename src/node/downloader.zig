@@ -6156,12 +6156,16 @@ test "current head header hedge excludes scope and pool pressure without spendin
     try std.testing.expectEqual(0, d.consensus_header_budget.count);
     try std.testing.expectEqual(1, d.inflight_eth_requests.inner.len());
     try std.testing.expectEqual(null, try h.f.takeWrite());
-    d.inflight_eth_requests.inner.first.?.elem.bootstrap_identity = .mainnet;
+    const primary: *List(Request(eth.Message)).Node = @alignCast(@fieldParentPtr("node", d.inflight_eth_requests.inner.first.?));
+    primary.elem.bootstrap_identity = .mainnet;
     d.hedgeConsensusHeader(&h.f.eth_provider, now, mono);
     try std.testing.expectEqual(1, d.consensus_header_budget.count);
     try std.testing.expectEqual(2, d.inflight_eth_requests.inner.len());
-    try std.testing.expectEqual(.mainnet, d.inflight_eth_requests.inner.first.?.elem.bootstrap_identity.?);
-    try std.testing.expectEqual(.mainnet, d.inflight_eth_requests.inner.last.?.elem.bootstrap_identity.?);
+    var current = d.inflight_eth_requests.inner.first;
+    while (current) |n| : (current = n.next) {
+        const node: *List(Request(eth.Message)).Node = @alignCast(@fieldParentPtr("node", n));
+        try std.testing.expectEqual(.mainnet, node.elem.bootstrap_identity.?);
+    }
     try std.testing.expectEqual(1, try h.f.drainWrites());
 }
 
