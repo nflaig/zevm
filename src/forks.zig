@@ -456,7 +456,7 @@ test "validation" {
         .{ .head = 20000000, .time = 1681338455, .hash = checksumBytes(0x12345678), .next = 0, .want = false },
         // Local is mainnet Amsterdam, far in the future. Remote announces Gopherium (non existing fork) at
         // some future timestamp 8888888888, for itself, but past block for local. Local is incompatible.
-        .{ .head = 88888888, .time = 8888888888, .hash = checksumBytes(0x07c9462e), .next = 8888888888, .want = false },
+        .{ .head = 88888888, .time = 8888888888, .hash = checksumBytes(0xb58019c7), .next = 8888888888, .want = false },
         // Local is mainnet Shanghai. Remote is also in Shanghai, but announces Gopherium (non existing
         // fork) at timestamp 1668000000, before Cancun. Local is incompatible.
         .{ .head = 20999999, .time = 1699999999, .hash = checksumBytes(0x71147644), .next = 1700000000, .want = false },

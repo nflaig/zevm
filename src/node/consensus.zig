@@ -89,18 +89,36 @@ pub fn finalizedHeader(a: std.mem.Allocator, json: []const u8) !struct { root: [
 }
 
 pub fn finalizedParent(a: std.mem.Allocator, json: []const u8, root: [32]u8, slot: u64) !Anchor {
+    return anchorForFork(a, json, root, slot, false);
+}
+
+fn anchorForFork(a: std.mem.Allocator, json: []const u8, root: [32]u8, slot: u64, allow_fulu: bool) !Anchor {
     const Response = struct {
         version: []const u8,
         execution_optimistic: bool = true,
         finalized: bool = false,
         data: struct { message: struct {
             slot: []const u8,
-            body: struct { signed_execution_payload_bid: ?struct { message: struct { parent_block_hash: HexHash } } = null },
+            body: struct {
+                signed_execution_payload_bid: ?struct { message: struct { parent_block_hash: HexHash } } = null,
+                execution_payload: ?struct { block_hash: HexHash, timestamp: []const u8 } = null,
+            },
         } },
     };
     const parsed = try std.json.parseFromSlice(Response, a, json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const r = parsed.value;
+    // A verified, finalized Fulu block directly commits its execution payload.
+    // After the fork it commits a bid whose own payload may never have landed.
+    if (allow_fulu and slot < Identity.mainnet.firstSlot()) {
+        if (!std.mem.eql(u8, r.version, "fulu")) return error.PostGloasRequired;
+        const payload = r.data.message.body.execution_payload orelse return error.UnverifiedConsensusAnchor;
+        const ts = try std.fmt.parseInt(u64, payload.timestamp, 10);
+        if (r.execution_optimistic or !r.finalized or try std.fmt.parseInt(u64, r.data.message.slot, 10) != slot or
+            ts < 1767747671 or ts != Identity.mainnet.genesisTime() + 12 * slot or r.data.message.body.signed_execution_payload_bid != null)
+            return error.UnverifiedConsensusAnchor;
+        return .{ .beacon_root = root, .slot = slot, .execution_hash = try nonzero(payload.block_hash.bytes) };
+    }
     if (!std.mem.eql(u8, r.version, "gloas") and !std.mem.eql(u8, r.version, "heze")) return error.PostGloasRequired;
     if (r.execution_optimistic or !r.finalized or try std.fmt.parseInt(u64, r.data.message.slot, 10) != slot)
         return error.UnverifiedConsensusAnchor;
@@ -193,7 +211,6 @@ pub fn eventHint(a: std.mem.Allocator, kind: EventKind, json: []const u8) !?Targ
     }
 }
 
-// Hoodi's pinned beacon identity is checked before its first anchor admission.
 // Match the public eth-clients consensus presets before consuming a trusted
 // local CL's finalized execution references or payload attributes.
 pub const Identity = enum(u64) {
@@ -280,6 +297,7 @@ pub const Tracker = struct {
     attributes_sink: ?AttributesSink = null,
     identity: ?Identity = null,
     identity_admitted: bool = false,
+    mainnet_transition: bool = false,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, url: []const u8, updates: *std.Io.Queue(Update)) !Tracker {
         const uri = try std.Uri.parse(url);
@@ -309,7 +327,7 @@ pub const Tracker = struct {
         var response = request.receiveHead(&redirect) catch |e| return requestError(&request, e);
         if (response.head.status != .ok) return error.ConsensusHttpError;
         var transfer: [8192]u8 = undefined;
-        return response.reader(&transfer).allocRemaining(a, .limited(4 << 20)) catch |e| return requestError(&request, e);
+        return response.reader(&transfer).allocRemaining(a, .limited(if (self.mainnet_transition and std.mem.startsWith(u8, path, "/eth/v2/beacon/blocks/")) 32 << 20 else 4 << 20)) catch |e| return requestError(&request, e);
     }
 
     fn timedGet(self: *Tracker, a: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -352,14 +370,15 @@ pub const Tracker = struct {
         }
         const checkpoint = try finalizedHeader(a, try self.timedGet(a, "/eth/v1/beacon/headers/finalized"));
         const path = try std.fmt.allocPrint(a, "/eth/v2/beacon/blocks/0x{s}", .{std.fmt.bytesToHex(checkpoint.root, .lower)});
-        const anchor = try finalizedParent(a, try self.timedGet(a, path), checkpoint.root, checkpoint.slot);
-        if (self.identity == .mainnet and anchor.slot < Identity.mainnet.firstSlot()) return error.PostGloasRequired;
+        const transition = self.identity == .mainnet and self.mainnet_transition;
+        const anchor = try anchorForFork(a, try self.timedGet(a, path), checkpoint.root, checkpoint.slot, transition);
+        if (self.identity == .mainnet and !transition and anchor.slot < Identity.mainnet.firstSlot()) return error.PostGloasRequired;
         // Network I/O does not hold the event publication lock. A delayed
         // refresh cannot overwrite a newer finalized anchor or race publication.
         const changed = try self.installAnchor(anchor);
-        if (self.identity != null) self.identity_admitted = true;
+        if (self.identity != null) self.identity_admitted = !transition or anchor.slot >= Identity.mainnet.firstSlot();
         if (changed)
-            log.info("trusted post-Gloas anchor: slot {} beacon {x} execution {x}", .{ anchor.slot, anchor.beacon_root, anchor.execution_hash });
+            log.info("trusted execution anchor: slot {} beacon {x} execution {x}", .{ anchor.slot, anchor.beacon_root, anchor.execution_hash });
     }
 
     fn installAnchor(self: *Tracker, anchor: Anchor) !bool {
@@ -399,7 +418,15 @@ pub const Tracker = struct {
     }
 
     fn publishForkChoice(self: *Tracker, a: std.mem.Allocator, kind: EventKind, data: []const u8, graph: []const u8, observed_at_ms: i64, observed_mono_ms: i64) !void {
-        const hint = try eventHint(a, kind, data);
+        // Old attributes can warm state via head events only, never start a builder.
+        const hint = eventHint(a, kind, data) catch |err| {
+            if (err == error.PostGloasRequired and self.mainnet_transition and self.identity == .mainnet and kind == .payload_attributes) {
+                const v = try std.json.parseFromSlice(struct { version: []const u8 }, a, data, .{ .ignore_unknown_fields = true });
+                defer v.deinit();
+                if (std.mem.eql(u8, v.value.version, "fulu")) return;
+            }
+            return err;
+        };
         const parsed = try std.json.parseFromSlice(ForkChoice, a, graph, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const branch = try targetNode(parsed.value, hint);
@@ -1168,4 +1195,30 @@ test "mainnet CL admission binds genesis, fork slot, chain and version" {
         defer a.free(invalid);
         try std.testing.expectError(error.MainnetForkMismatch, verifyIdentity(.mainnet, a, genesis, invalid));
     }
+}
+
+test "only verified Fulu mainnet snapshots opt in to preloading" {
+    const a = std.testing.allocator;
+    const slot = Identity.mainnet.firstSlot() - 1;
+    const block = "{\"version\":\"fulu\",\"execution_optimistic\":false,\"finalized\":true,\"data\":{\"message\":{\"slot\":\"16179199\",\"body\":{\"execution_payload\":{\"block_hash\":\"" ++ test_payload ++ "\",\"timestamp\":\"1800974411\"}}}}}";
+    const root: [32]u8 = @splat(1);
+    try std.testing.expectError(error.PostGloasRequired, finalizedParent(a, block, root, slot));
+    try std.testing.expectError(error.PostGloasRequired, anchorForFork(a, block, root, slot + 1, true));
+    const anchor = try anchorForFork(a, block, root, slot, true);
+    try std.testing.expectEqual(@as([32]u8, @splat(0x33)), anchor.execution_hash);
+    for ([_][2][]const u8{ .{ "false", "true" }, .{ "true", "false" }, .{ "1800974411", "1800974412" }, .{ "16179199", "16179198" } }) |pair| {
+        const bad = try std.mem.replaceOwned(u8, a, block, pair[0], pair[1]);
+        defer a.free(bad);
+        try std.testing.expectError(error.UnverifiedConsensusAnchor, anchorForFork(a, bad, root, slot, true));
+    }
+}
+
+test "the selected Fulu head and first Gloas attributes agree on the execution parent" {
+    const a = std.testing.allocator;
+    const graph = "{\"data\":{\"extra_data\":{\"head\":{\"block_root\":\"" ++ test_root ++ "\",\"payload_status\":\"full\"}},\"fork_choice_nodes\":[{\"slot\":\"16179199\",\"block_root\":\"" ++ test_root ++ "\",\"payload_status\":\"full\",\"validity\":\"valid\",\"execution_block_hash\":\"" ++ test_parent ++ "\",\"extra_data\":{\"execution_optimistic\":false}}]}}";
+    const attrs = try std.mem.replaceOwned(u8, a, test_attributes, "125", "16179200");
+    defer a.free(attrs);
+    const head = try targetHead(a, graph, null);
+    try std.testing.expectEqual(Identity.mainnet.firstSlot() - 1, head.slot);
+    try std.testing.expectEqual(head, try targetHead(a, graph, try eventHint(a, .payload_attributes, attrs)));
 }

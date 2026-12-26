@@ -105,6 +105,17 @@ pub const BlockHeader = struct {
     block_access_list_hash: ?[32]u8,
     slot_number: ?u64,
 
+    /// Only meaningful after authenticating the chain and the exact header hash.
+    /// Fulu never encoded a slot. Keep it absent so re-encoding preserves the hash.
+    pub fn mainnetFuluSlot(self: BlockHeader) ?u64 {
+        const genesis = 1606824023;
+        if (self.timestamp < 1767747671 or self.timestamp >= @import("forks.zig").mainnet_amsterdam_time or
+            (self.timestamp - genesis) % 12 != 0 or self.slot_number != null or self.block_access_list_hash != null or
+            self.base_fee_per_gas == null or self.withdrawals_root == null or self.blob_gas_used == null or
+            self.excess_blob_gas == null or self.parent_beacon_block_root == null or self.requests_hash == null) return null;
+        return (self.timestamp - genesis) / 12;
+    }
+
     pub fn encodeToRLP(self: BlockHeader, allocator: std.mem.Allocator, list: *std.array_list.Managed(u8)) !void {
         switch (trailingNullCount(BlockHeader, self)) {
             inline 0...8 => |n| {

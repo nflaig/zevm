@@ -94,6 +94,11 @@ pub const Downloader = struct {
     // Initial finalized bootstrap only. A finalized Gloas block may still refer
     // to a Fulu execution parent. Never import it or retry the same hash.
     waiting_prefork_parent: ?[32]u8 = null,
+    fulu_dir: ?std.Io.Dir = null,
+    waiting_delta: ?[32]u8 = null,
+    delta_retry: ?std.Io.Timestamp = null,
+    delta_notice: ?std.Io.Timestamp = null,
+
     bootstrap_target: ?consensus.Anchor = null,
     consensus_probe: ?[32]u8 = null,
     consensus_probe_generation: u64 = 0,
@@ -161,6 +166,7 @@ pub const Downloader = struct {
         next_pivot: types.BlockHeader,
         target_pivot: types.BlockHeader,
         start_number: u64,
+        selected_generation: u64 = 0,
         started_at: std.Io.Timestamp,
         drain_started_at: ?std.Io.Timestamp = null,
 
@@ -226,16 +232,18 @@ pub const Downloader = struct {
     }
 
     pub fn run(self: *Self) !void {
-        const tag = enum(u8) { eth, snap, validated, tick, target };
+        const tag = enum(u8) { eth, snap, validated, delta, tick, target };
         const msg = union(tag) {
             eth: @typeInfo(@TypeOf(eth.Provider.next)).@"fn".return_type.?,
             snap: @typeInfo(@TypeOf(snap.Provider.next)).@"fn".return_type.?,
             validated: @typeInfo(@TypeOf(std.Io.Queue(ValidatedResponse).getOne)).@"fn".return_type.?,
+            delta: @typeInfo(@TypeOf(std.Io.sleep)).@"fn".return_type.?,
             tick: @typeInfo(@TypeOf(std.Io.sleep)).@"fn".return_type.?,
             target: @typeInfo(@TypeOf(std.Io.Queue(consensus.Update).getOne)).@"fn".return_type.?,
         };
 
-        var buf: [5]msg = undefined;
+        var delta_timer = false;
+        var buf: [6]msg = undefined;
         var select: std.Io.Select(msg) = .init(self.io, &buf);
         defer self.task_group.cancel(self.io);
         defer select.cancelDiscard();
@@ -288,6 +296,10 @@ pub const Downloader = struct {
                     try self.handleValidated(validated);
                     self.observeHandle(validated.resp.msgName(), busy_start);
                 },
+                .delta => |result| {
+                    try result;
+                    delta_timer = false;
+                },
                 .tick => {
                     defer select.concurrent(.tick, std.Io.sleep, .{ self.io, .fromSeconds(1), .awake }) catch |e| std.debug.panic("downloader: failed to spawn task: {}", .{e});
                     try self.handleTick();
@@ -304,7 +316,27 @@ pub const Downloader = struct {
             // In CL-managed shadow mode, don't wait for the one-second recovery
             // tick between a target, its headers, its BAL and the next checkpoint.
             if (self.consensus_updates != null) try self.advanceShadowWork();
+            if (!delta_timer and self.waiting_delta != null) {
+                try select.concurrent(.delta, std.Io.sleep, .{ self.io, .fromMilliseconds(100), .awake });
+                delta_timer = true;
+            }
         }
+    }
+
+    fn preload(self: *const Self) bool {
+        return self.cfg.chain_id == 1 and self.fulu_dir != null;
+    }
+
+    fn headerSlot(self: *const Self, h: types.BlockHeader) !u64 {
+        if (self.preload()) if (h.mainnetFuluSlot()) |slot| return slot;
+        const slot = h.slot_number orelse return error.PostGloasRequired;
+        if (h.block_access_list_hash == null) return error.PostGloasRequired;
+        if (self.cfg.chain_id == 1) {
+            const id = consensus.Identity.mainnet;
+            if (slot < id.firstSlot() or h.timestamp != @as(u128, slot) * 12 + id.genesisTime())
+                return error.PostGloasRequired;
+        }
+        return slot;
     }
 
     fn handleTick(self: *Self) !void {
@@ -812,6 +844,7 @@ pub const Downloader = struct {
         defer arena.deinit();
         const checkpoint = try snapshots_db.readCheckpoint(self.eth_db.kv_store, txn, arena.allocator());
         if (checkpoint) |header| {
+            if (self.cfg.chain_id == 1) _ = try self.headerSlot(header);
             // Existing transactional branch metadata supersedes the old append-only
             // header files. Old prototypes can initialize only at their checkpoint;
             // they cannot invent undo history preceding it.
@@ -828,8 +861,8 @@ pub const Downloader = struct {
         } else if (try branches.state(self.eth_db.kv_store, txn) != null) {
             if (!restart_bootstrap) return error.IncompleteStateCheckpoint;
             const anchor = try self.readConsensusAnchor(txn, arena.allocator()) orelse return error.IncompleteStateCheckpoint;
-            const header = try bootstrap_db.restart(self.eth_db.kv_store, txn, arena.allocator(), anchor.execution_hash);
-            if (header.slot_number.? > anchor.slot) return error.BootstrapBranchMismatch;
+            const header = try bootstrap_db.restartWithTransition(self.eth_db.kv_store, txn, arena.allocator(), anchor.execution_hash, self.preload());
+            if ((try self.headerSlot(header)) > anchor.slot) return error.BootstrapBranchMismatch;
             try owned.commit();
             self.pending_bootstrap = header;
             log.info("shadow cleared incomplete bootstrap at authorized anchor {} hash {x}; awaiting fresh finalized anchor, no state view published", .{ header.number, header.hash() });
@@ -999,7 +1032,7 @@ pub const Downloader = struct {
         }
         const header = headers[0];
         if (!std.meta.eql(header.hash(), expected)) return error.ConsensusHeaderHashMismatch;
-        if (header.block_access_list_hash == null or header.slot_number == null) {
+        if ((header.block_access_list_hash == null or header.slot_number == null) and !(self.preload() and header.mainnetFuluSlot() != null)) {
             if (!self.canWaitForPreforkParent() or req.bootstrap_identity != consensus.Identity.forChain(self.cfg.chain_id) or !preforkHeader(header, req.bootstrap_identity))
                 return error.PostGloasRequired;
             self.free_eth_requests.push(req);
@@ -1009,12 +1042,7 @@ pub const Downloader = struct {
             log.info("Awaiting a post-Gloas finalized execution parent: slot={} parent={x}; no state admitted", .{ self.consensus_update.?.anchor.slot, expected });
             return;
         }
-        if (self.cfg.chain_id == 1) {
-            const id = consensus.Identity.mainnet;
-            const slot = header.slot_number.?;
-            if (slot < id.firstSlot() or header.timestamp != @as(u128, slot) * 12 + id.genesisTime())
-                return error.PostGloasRequired;
-        }
+        _ = try self.headerSlot(header);
         self.logConsensusHeader(req, "validation", "valid_winner");
         self.free_eth_requests.push(req);
         // Only a valid decoded current-target header can win. Pending/inflight
@@ -1025,7 +1053,7 @@ pub const Downloader = struct {
 
         if (self.consensus_anchor == null or self.pending_bootstrap != null) {
             const anchor = self.consensus_update.?.anchor;
-            if (!std.meta.eql(anchor.execution_hash, expected) or header.slot_number.? > anchor.slot)
+            if (!std.meta.eql(anchor.execution_hash, expected) or (try self.headerSlot(header)) > anchor.slot)
                 return error.BootstrapBranchMismatch;
             if (self.consensus_anchor) |previous| {
                 if (anchor.slot < previous.slot or (anchor.slot == previous.slot and !std.meta.eql(anchor, previous)))
@@ -1045,7 +1073,7 @@ pub const Downloader = struct {
             var encoded = std.array_list.Managed(u8).init(allocator);
             try rlp.serialize(consensus.Anchor, allocator, anchor, &encoded);
             if (self.pending_bootstrap) |cleared| {
-                try branches.reanchorClearedUnverified(store, txn, allocator, cleared.hash(), header);
+                try branches.reanchorClearedUnverifiedWithTransition(store, txn, allocator, cleared.hash(), header, self.preload());
                 try store.table(txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Upsert);
             } else {
                 try store.table(txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Create);
@@ -1060,7 +1088,7 @@ pub const Downloader = struct {
         } else {
             if (self.shadow_snapshots.?.status().count == 0) {
                 const anchor = self.consensus_update.?.anchor;
-                if (!std.meta.eql(anchor.execution_hash, expected) or header.slot_number.? > anchor.slot)
+                if (!std.meta.eql(anchor.execution_hash, expected) or (try self.headerSlot(header)) > anchor.slot)
                     return error.BootstrapBranchMismatch;
                 const pivot = self.state.?.pivot;
                 if (header.number <= pivot.number or header.number - pivot.number > branches.extension_limit)
@@ -1071,10 +1099,34 @@ pub const Downloader = struct {
         }
     }
 
+    /// The local helper follows canonical Fulu blocks. It may never produce
+    /// a delta for a displaced head. Reset only the unexecuted header lead,
+    /// never a verified account or a finalized partial bootstrap.
+    fn abandonMissingDelta(self: *Self) !void {
+        const missing = self.waiting_delta orelse return;
+        const heal = if (self.state_heal) |*h| h else return;
+        if (self.state.?.phase != .catchup or self.bootstrapIncomplete() or heal.bal_requested or
+            !std.meta.eql(missing, heal.next_pivot.hash())) return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const store = self.eth_db.kv_store;
+        var owned: kv.OwnedTransaction = .{ .txn = try store.transaction_rw() };
+        defer owned.deinit();
+        const checkpoint = try snapshots_db.readCheckpoint(store, owned.txn, arena.allocator()) orelse return error.StateNotReady;
+        if (!std.meta.eql(checkpoint.hash(), heal.next_pivot.parent_hash)) return error.StateCheckpointBranchMismatch;
+        try branches.select(store, owned.txn, arena.allocator(), checkpoint, &.{});
+        try owned.commit();
+        self.state.?.pivot = checkpoint;
+        heal.stale_storage_roots.deinit(self.allocator);
+        self.state_heal = null;
+        self.waiting_delta = null;
+    }
+
     fn selectConsensusTarget(self: *Self, header: types.BlockHeader) !void {
         const hash = header.hash();
-        const head = try self.eth_db.head();
         if (std.meta.eql(self.syncTarget().hash, hash)) return;
+        try self.abandonMissingDelta();
+        const head = try self.eth_db.head();
         self.cancelHeaderRequests(.chain);
         self.header_generation = std.math.add(u64, self.header_generation, 1) catch return error.HeaderGenerationExhausted;
         try self.clearDownloadedHeaders();
@@ -1129,7 +1181,18 @@ pub const Downloader = struct {
             try self.checkHeaderDownloadComplete();
         }
         if (self.state != null) try self.advanceStateDownload();
-        if (self.state_heal != null) try self.advanceStateHeal();
+        // Drain a small cached prefix without waiting for unrelated peer events.
+        // Leave the network and SNAP paths at one advancement per event.
+        for (0..4) |_| {
+            const before = self.state_heal orelse break;
+            try self.advanceStateHeal();
+            if (!self.preload() or self.waiting_delta != null or before.next_pivot.mainnetFuluSlot() == null) break;
+            const after = self.state_heal orelse break;
+            if (before.next_pivot.number == after.next_pivot.number and before.bal_applied == after.bal_applied) break;
+        }
+        // A missing delta can abandon the selected lead in this same pass.
+        // Re-probe the existing CL target without waiting for another update.
+        if (self.preload() and self.state_heal == null and self.header == null) try self.advanceConsensusTarget();
         try self.advanceAncestorDownload();
         const update = self.consensus_update orelse return;
         const status = self.shadow_snapshots.?.status();
@@ -1460,6 +1523,7 @@ pub const Downloader = struct {
                 .deadline = primary.deadline,
                 .header_purpose = .consensus,
                 .header_generation = primary.header_generation,
+                .bootstrap_identity = primary.bootstrap_identity,
                 .header_secondary = true,
                 .msg = .{ .get_block_headers = .{ .id = id, .range = primary.msg.get_block_headers.range } },
             };
@@ -1755,7 +1819,7 @@ pub const Downloader = struct {
         req.header_generation = if (purpose == .consensus) self.consensus_probe_generation else self.header_generation;
         req.header_purpose = purpose;
         req.header_secondary = false;
-        req.bootstrap_identity = if (purpose == .consensus and self.canWaitForPreforkParent()) consensus.Identity.forChain(self.cfg.chain_id) else null;
+        req.bootstrap_identity = if (purpose == .consensus and (self.preload() or self.canWaitForPreforkParent())) consensus.Identity.forChain(self.cfg.chain_id) else null;
         req.id = 0;
         req.peer = invalid_peer;
         req.sent_at = .fromNanoseconds(0);
@@ -1927,10 +1991,10 @@ pub const Downloader = struct {
         const a = arena.allocator();
         const headers = try self.readDownladedHeaders(a, current.number + 1, target.number - current.number);
         const next = headers[headers.len - 1];
-        if (next.slot_number == null or next.slot_number.? > anchor.slot) return error.BootstrapBranchMismatch;
+        if ((try self.headerSlot(next)) > anchor.slot) return error.BootstrapBranchMismatch;
         var owned: kv.OwnedTransaction = .{ .txn = try self.eth_db.kv_store.transaction_rw() };
         defer owned.deinit();
-        try bootstrap_db.advance(self.eth_db.kv_store, owned.txn, a, current.hash(), anchor.execution_hash, headers);
+        try bootstrap_db.advanceWithTransition(self.eth_db.kv_store, owned.txn, a, current.hash(), anchor.execution_hash, headers, self.preload());
         var encoded = std.array_list.Managed(u8).init(a);
         try rlp.serialize(consensus.Anchor, a, anchor, &encoded);
         try self.eth_db.kv_store.table(owned.txn, .state_meta).set("consensus-anchor-v1", encoded.items, .Upsert);
@@ -2072,6 +2136,7 @@ pub const Downloader = struct {
 
         if (self.state_heal) |*state_heal| {
             state_heal.target_pivot = target_pivot;
+            state_heal.selected_generation = self.header_generation;
             log.info("state heal: target moved to {}", .{target_pivot.number});
         } else {
             const next_pivot = try self.eth_db.readHeader(cur_pivot.number + 1) orelse unreachable;
@@ -2080,6 +2145,7 @@ pub const Downloader = struct {
                 .target_pivot = target_pivot,
                 .next_pivot = next_pivot,
                 .start_number = cur_pivot.number,
+                .selected_generation = self.header_generation,
                 .started_at = std.Io.Clock.now(.awake, self.io),
                 .drain_started_at = std.Io.Clock.now(.awake, self.io),
             };
@@ -2676,10 +2742,95 @@ pub const Downloader = struct {
                 return;
             }
             self.stashSnapRequests();
+            // The first Amsterdam block and every successor must use the peer
+            // BAL committed in that header. Never accept a local substitute.
+            if (self.cfg.chain_id == 1) {
+                const h = state_heal.next_pivot;
+                _ = try self.headerSlot(h);
+                if (h.block_access_list_hash == null) {
+                    if (!try self.applyFuluDelta(h)) {
+                        // A newer head can be selected before the first local
+                        // cache miss. Its range cutoff belongs to the old lead.
+                        // Re-probe from the verified checkpoint, even if the
+                        // beacon sends no more heads before activation.
+                        if (self.state.?.phase == .catchup and !self.bootstrapIncomplete() and
+                            state_heal.selected_generation != self.header_generation)
+                        {
+                            try self.abandonMissingDelta();
+                            self.cancelHeaderRequests(.chain);
+                            self.header_generation = try std.math.add(u64, self.header_generation, 1);
+                            try self.clearDownloadedHeaders();
+                            self.header = null;
+                            const cp = self.state.?.pivot;
+                            self.sync_target_mutex.lockUncancelable(self.io);
+                            self.sync_target = .{ .number = cp.number, .hash = cp.hash(), .cutoff_number = cp.number, .cutoff_hash = cp.hash() };
+                            self.sync_target_mutex.unlock(self.io);
+                        }
+                        return;
+                    }
+                    state_heal.bal_requested = true;
+                    state_heal.bal_applied = true;
+                    return;
+                }
+            }
             const bal_req = self.free_eth_requests.pop() orelse return;
             try self.requestRemainingBals(bal_req);
             state_heal.bal_requested = true;
         }
+    }
+
+    /// Private cache populated by the local pre-fork witness replay job.
+    /// The writer fsyncs a temporary file before same-directory atomic rename.
+    /// No peer input supplies a path. A missing file stalls the heal and SNAP.
+    /// Existing root checks apply on catch-up and before SNAP publication.
+    fn applyFuluDelta(self: *Self, h: types.BlockHeader) !bool {
+        if (!self.preload() or h.mainnetFuluSlot() == null) return error.InvalidFuluHeader;
+        const hash = h.hash();
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        if (self.waiting_delta) |missing| {
+            if (std.meta.eql(missing, hash) and self.delta_retry.?.durationTo(now).toMilliseconds() < 100) return false;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "{s}.rlp", .{std.fmt.bytesToHex(hash, .lower)});
+        const bytes = self.fulu_dir.?.readFileAlloc(self.io, path, a, .limited(32 << 20)) catch |err| return self.deferFuluDelta(h, now, err);
+        const delta = parseFuluDelta(a, h, bytes) catch |err| return self.deferFuluDelta(h, now, err);
+        // Only errors before the first state mutation can be retried here.
+        try self.applyBal(delta);
+        self.waiting_delta = null;
+        return true;
+    }
+
+    fn deferFuluDelta(self: *Self, h: types.BlockHeader, now: std.Io.Timestamp, err: anyerror) !bool {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
+        const hash = h.hash();
+        if (self.waiting_delta == null or !std.meta.eql(self.waiting_delta.?, hash) or
+            self.delta_notice.?.durationTo(now).toSeconds() >= 30)
+        {
+            log.warn("waiting for Fulu delta block={} hash={x} error={s} heal_seconds={}", .{ h.number, hash, @errorName(err), self.state_heal.?.started_at.durationTo(now).toSeconds() });
+            self.delta_notice = now;
+        }
+        self.waiting_delta = hash;
+        self.delta_retry = now;
+        return false;
+    }
+
+    fn parseFuluDelta(a: std.mem.Allocator, h: types.BlockHeader, bytes: []const u8) !types.BlockAccessLists {
+        if (h.mainnetFuluSlot() == null or bytes.len <= 100 or !std.mem.eql(u8, bytes[0..4], "FUL1") or
+            !std.mem.eql(u8, bytes[4..36], &h.hash()) or !std.mem.eql(u8, bytes[36..68], &h.parent_hash) or
+            !std.mem.eql(u8, bytes[68..100], &h.state_root)) return error.InvalidFuluDelta;
+        var changes: types.BlockAccessLists = undefined;
+        if (try rlp.deserialize(types.BlockAccessLists, a, bytes[100..], &changes) != bytes.len - 100) return error.InvalidFuluDelta;
+        for (changes, 0..) |change, i| {
+            if ((i > 0 and changes[i - 1].addr >= change.addr) or change.storage_reads.len != 0 or
+                change.balance_changes.len != 1 or change.nonce_changes.len != 1 or change.code_changes.len > 1)
+                return error.InvalidFuluDelta;
+            for (change.storage_changes, 0..) |sc, k| {
+                if (sc.changes.len != 1 or (k > 0 and change.storage_changes[k - 1].key >= sc.key)) return error.InvalidFuluDelta;
+            }
+        }
+        return changes;
     }
 
     fn bootstrapIncomplete(self: *const Self) bool {
@@ -2715,6 +2866,11 @@ pub const Downloader = struct {
 
     fn handleBals(self: *Self, req: *Request(eth.Message), outcome: anyerror!ValidationOutcome) !void {
         if (self.state_heal) |*state_heal| {
+            // An obsolete peer response can outlive a branch selection.
+            if (state_heal.next_pivot.block_access_list_hash == null or state_heal.bal_applied) {
+                self.free_eth_requests.push(req);
+                return;
+            }
             const bals: []VerifiedBal = if (outcome) |result| result.bals else |_| &.{};
             const hedged = state_heal.bal_hedge_winner == req.id;
             if (hedged) log.info("BAL retry decoded: block {}, request {}, lists {}, outcome {s}", .{
@@ -2722,7 +2878,7 @@ pub const Downloader = struct {
             });
             state_heal.bal_hedge_winner = null;
             for (bals) |bal| {
-                if (!std.meta.eql(bal.hash, state_heal.next_pivot.block_access_list_hash.?)) break;
+                if (!std.meta.eql(bal.hash, state_heal.next_pivot.block_access_list_hash orelse return error.PostGloasRequired)) break;
                 std.debug.assert(!state_heal.bal_applied);
                 try self.applyBal(bal.parsed);
                 if (hedged) log.info("BAL retry applied: block {}, request {}, heal_elapsed {}ms", .{
@@ -6000,9 +6156,15 @@ test "current head header hedge excludes scope and pool pressure without spendin
     try std.testing.expectEqual(0, d.consensus_header_budget.count);
     try std.testing.expectEqual(1, d.inflight_eth_requests.inner.len());
     try std.testing.expectEqual(null, try h.f.takeWrite());
+    primary.bootstrap_identity = .mainnet;
     d.hedgeConsensusHeader(&h.f.eth_provider, now, mono);
     try std.testing.expectEqual(1, d.consensus_header_budget.count);
     try std.testing.expectEqual(2, d.inflight_eth_requests.inner.len());
+    var current = d.inflight_eth_requests.inner.first;
+    while (current) |n| : (current = n.next) {
+        const node: *List(Request(eth.Message)).Node = @alignCast(@fieldParentPtr("node", n));
+        try std.testing.expectEqual(.mainnet, node.elem.bootstrap_identity.?);
+    }
     try std.testing.expectEqual(1, try h.f.drainWrites());
 }
 
@@ -6411,4 +6573,262 @@ test "Hoodi existing checkpoints cannot use the initial parent wait exception" {
     try std.testing.expectEqual(null, h.f.downloader.waiting_prefork_parent);
     try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     try std.testing.expectEqual(h.f.parent.hash(), h.f.snapshots.status().headers[0].hash());
+}
+
+test "mainnet transition authenticates Fulu, pauses on a missing delta and changes to committed BALs" {
+    const io = std.testing.io;
+    var f: BootstrapTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    f.cfg = @import("config.zig").mainnet_config;
+    const d = &f.downloader;
+    d.fulu_dir = try f.dir.dir.openDir(io, "db", .{});
+    defer d.fulu_dir.?.close(io);
+    var h = @import("config.zig").hoodi_config.genesis_header;
+    h.number = 24000000;
+    h.timestamp = consensus.Identity.mainnet.forkTime() - 24;
+    h.base_fee_per_gas = 1;
+    h.withdrawals_root = types.empty_root_hash;
+    h.excess_blob_gas = 0;
+    h.blob_gas_used = 0;
+    h.parent_beacon_block_root = @splat(1);
+    h.requests_hash = @splat(2);
+    h.state_root = types.empty_root_hash;
+    const slot = consensus.Identity.mainnet.firstSlot() - 2;
+    try std.testing.expectEqual(slot, try d.headerSlot(h));
+    try f.accept(try f.request(h, slot), h);
+    try std.testing.expectEqual(h.hash(), d.consensus_anchor.?.execution_hash);
+    try std.testing.expectEqual(0, f.views.status().count);
+    d.free_snap_requests.push(d.pending_snap_requests.pop().?);
+    try d.hashTrie(null, h.state_root);
+    try d.publishHashedState(h);
+    // A verified checkpoint still needs explicit transition admission on restart.
+    var again = try Downloader.init(io, a, &f.cfg, &f.db, &f.eth_provider, &f.snap_provider);
+    defer again.task_group.cancel(io);
+    var restored: snapshots_db.Snapshots = .{ .io = io, .store = &f.store };
+    defer restored.deinit();
+    try std.testing.expectError(error.PostGloasRequired, again.enableShadow(&restored, true));
+    again.fulu_dir = d.fulu_dir;
+    try again.enableShadow(&restored, true);
+    const native = @import("../native_state.zig");
+    var reader: native.Reader = .{ .eth = &f.db, .snapshots = &restored };
+    defer reader.deinit();
+    const parent: native.Parent = .{ .block_hash = h.hash(), .state_root = h.state_root };
+    try std.testing.expectError(error.PostGloasRequired, reader.acquire(parent));
+    reader.mainnet_transition = true;
+    var lease = try reader.acquire(parent);
+    lease.deinit();
+    d.state.?.phase = .catchup;
+    d.state.?.account_fetch_head = std.math.maxInt(u256);
+    var child = h;
+    child.number += 1;
+    child.timestamp += 12;
+    child.parent_hash = h.hash();
+    var stored = @import("../trie/storage_trie.zig").StorageTrie.init(a);
+    try stored.update(&.{types.keccakOfU256(1)}, &.{7});
+    var contract = types.EmptyAccount;
+    contract.balance = 18;
+    contract.nonce = 1;
+    std.crypto.hash.sha3.Keccak256.hash(&.{0}, &contract.code_hash, .{});
+    contract.storage_hash = try stored.rootHash();
+    var pre = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    var receiver = types.EmptyAccount;
+    receiver.balance = 41;
+    try pre.updateUnsorted(&.{ types.keccakOfU160(2), types.keccakOfU160(3) }, &.{ contract, receiver });
+    child.state_root = try pre.rootHash();
+    var first = child;
+    first.number += 1;
+    first.timestamp += 12;
+    first.parent_hash = child.hash();
+    first.slot_number = slot + 2;
+    var value = types.EmptyAccount;
+    value.balance = 1234000000000;
+    var updated = @import("../trie/account_trie.zig").AccountTrie.init(a);
+    try updated.updateUnsorted(&.{ types.keccakOfU160(1), types.keccakOfU160(2), types.keccakOfU160(3) }, &.{ value, contract, receiver });
+    first.state_root = try updated.rootHash();
+    var balances = [_]types.BalanceChange{.{ .index = 1, .balance = value.balance }};
+    var changes = [_]types.AccountChanges{.{ .addr = 1, .storage_changes = &.{}, .storage_reads = &.{}, .balance_changes = &balances, .nonce_changes = &.{}, .code_changes = &.{} }};
+    var encoded = std.array_list.Managed(u8).init(a);
+    try rlp.serialize(types.BlockAccessLists, a, &changes, &encoded);
+    first.block_access_list_hash = @splat(0);
+    std.crypto.hash.sha3.Keccak256.hash(encoded.items, &first.block_access_list_hash.?, .{});
+    const range = d.free_eth_requests.pop().?;
+    range.msg = .{ .get_block_headers = .{ .range = .{ .origin = .{ .hash = first.hash() }, .amount = 3 } } };
+    range.header_purpose = .chain;
+    range.bootstrap_identity = null;
+    var raws: [3]rlp.RawValue = undefined;
+    for ([_]types.BlockHeader{ first, child, h }, &raws) |item, *raw| {
+        var bytes = std.array_list.Managed(u8).init(a);
+        try rlp.serialize(types.BlockHeader, a, item, &bytes);
+        raw.* = .{ .value = bytes.items };
+    }
+    const checked = try Downloader.validateHeaderResponse(a, range, .{ .request_id = 0, .rlps = &raws });
+    try std.testing.expectEqual(h.hash(), checked.headers.headers[0].hash());
+    d.free_eth_requests.push(range);
+    {
+        var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
+        defer owned.deinit();
+        try branches.select(&f.store, owned.txn, a, h, &.{ child, first });
+        try owned.commit();
+    }
+    try std.testing.expect(try d.startStateHeal(h, first));
+    try d.advanceStateHeal();
+    try std.testing.expect(!d.state_heal.?.bal_requested);
+    try std.testing.expectError(error.StateViewUnavailable, f.views.acquire(child.hash(), child.state_root));
+    var stale = [_]VerifiedBal{.{ .hash = @splat(1), .parsed = &.{} }};
+    try d.handleBals(d.free_eth_requests.pop().?, .{ .bals = &stale });
+    try d.handleBals(d.free_eth_requests.pop().?, error.NoResponse);
+    try std.testing.expect(d.pending_eth_requests.empty());
+    // Simulate learning a new target between two local deltas.
+    d.header_generation += 1;
+    d.waiting_delta = null;
+    try d.advanceStateHeal();
+    try std.testing.expectEqual(null, d.state_heal);
+    try std.testing.expectEqual(h.hash(), (try f.db.head()).hash);
+    {
+        var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
+        defer owned.deinit();
+        try branches.select(&f.store, owned.txn, a, h, &.{ child, first });
+        try owned.commit();
+    }
+    try std.testing.expect(try d.startStateHeal(h, first));
+    var framed = std.array_list.Managed(u8).init(a);
+    try framed.appendSlice("FUL1");
+    try framed.appendSlice(&child.hash());
+    try framed.appendSlice(&child.parent_hash);
+    try framed.appendSlice(&child.state_root);
+    // Independent Go encoder fixture with balance, nonce, deployed code
+    // and two storage writes including a zero. The roots are computed above.
+    const wire = "f851ef940000000000000000000000000000000000000002ccc501c3c28007c502c3c28080c0c3c28012c3c28001c3c28000e0940000000000000000000000000000000000000003c0c0c3c28029c3c28080c0";
+    var bytes: [wire.len / 2]u8 = undefined;
+    try framed.appendSlice(try std.fmt.hexToBytes(&bytes, wire));
+    try framed.append(0);
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, child, framed.items));
+    _ = framed.pop();
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, h, framed.items));
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, first, framed.items));
+    const name = try std.fmt.allocPrint(a, "db/{s}.rlp", .{std.fmt.bytesToHex(child.hash(), .lower)});
+    try f.dir.dir.writeFile(io, .{ .sub_path = name, .data = framed.items });
+    d.waiting_delta = null;
+    try d.advanceStateHeal();
+    const view = try f.views.acquire(child.hash(), child.state_root);
+    defer view.deinit();
+    try std.testing.expectEqual(null, view.header.slot_number);
+    try d.advanceStateHeal();
+    const req = d.pending_eth_requests.pop().?;
+    try std.testing.expectEqual(first.hash(), req.msg.get_block_access_list.hashes[0]);
+    var bal_raw = [_]rlp.RawValue{.{ .value = encoded.items }};
+    const validated = try Downloader.validateBal(a, .{ .request_id = req.id, .rlps = &bal_raw });
+    try d.handleBals(req, validated);
+    const fork_view = try f.views.acquire(first.hash(), first.state_root);
+    defer fork_view.deinit();
+    try std.testing.expectEqual(first.state_root, fork_view.header.state_root);
+}
+
+test "missing Fulu state holds a rolling bootstrap and permits head replacement in either order" {
+    const io = std.testing.io;
+    const Case = enum { incomplete, selected_first, waiting_first, restart };
+    for (std.enums.values(Case)) |case| {
+        var f: BootstrapTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const a = f.arena.allocator();
+        f.cfg = @import("config.zig").mainnet_config;
+        const d = &f.downloader;
+        d.fulu_dir = try f.dir.dir.openDir(io, "db", .{});
+        defer d.fulu_dir.?.close(io);
+        var h = @import("config.zig").hoodi_config.genesis_header;
+        h.number = 32; // Use a small file offset for non-sparse test filesystems.
+        h.timestamp = consensus.Identity.mainnet.forkTime() - 3 * 12;
+        h.base_fee_per_gas = 1;
+        h.withdrawals_root = types.empty_root_hash;
+        h.excess_blob_gas = 0;
+        h.blob_gas_used = 0;
+        h.parent_beacon_block_root = @splat(1);
+        h.requests_hash = @splat(2);
+        h.state_root = types.empty_root_hash;
+        const slot = consensus.Identity.mainnet.firstSlot() - 3;
+        try f.accept(try f.request(h, slot), h);
+        d.free_snap_requests.push(d.pending_snap_requests.pop().?);
+        var x = h;
+        x.number += 1;
+        x.timestamp += 12;
+        x.parent_hash = h.hash();
+        var y = x;
+        y.beneficiary = @splat(9);
+        if (case == .incomplete) {
+            try f.accept(try f.request(x, slot + 1), x);
+            var pair = [_]types.BlockHeader{ h, x };
+            var hashes = [_][32]u8{ h.hash(), x.hash() };
+            try d.handleHeaders(d.pending_eth_requests.pop().?, .{ .headers = .{ .headers = &pair, .hashes = &hashes } });
+            try d.advanceStateHeal();
+            try std.testing.expectEqual(x.hash(), d.waiting_delta.?);
+            // A newer finalized checkpoint cannot invalidate the partial trie.
+            d.consensus_update.?.anchor.slot += 1;
+            d.consensus_update.?.anchor.execution_hash = @splat(4);
+            try d.advanceConsensusTarget();
+            try std.testing.expectEqual(x.hash(), d.desiredConsensusHash().?);
+            try std.testing.expect(d.pending_eth_requests.empty());
+            y = x;
+        } else {
+            try d.hashTrie(null, h.state_root);
+            try d.publishHashedState(h);
+            d.state.?.phase = .catchup;
+            d.consensus_update.?.head = .{ .slot = slot + 1, .hash = x.hash() };
+            try d.selectConsensusTarget(x);
+            try d.advanceStateDownload();
+            try std.testing.expect(d.state_heal != null);
+            if (case == .restart) {
+                d.task_group.cancel(io);
+                d.state_heal.?.stale_storage_roots.deinit(d.allocator);
+                d.state.?.code_hashes.deinit(std.heap.page_allocator);
+                const dir = d.fulu_dir;
+                f.views.deinit();
+                f.views = .{ .io = io, .store = &f.store };
+                d.* = try Downloader.init(io, a, &f.cfg, &f.db, &f.eth_provider, &f.snap_provider);
+                d.fulu_dir = dir;
+                try d.enableShadow(&f.views, true);
+                try d.enableConsensus(&f.updates);
+                d.consensus_update = .{ .anchor = d.consensus_anchor.?, .head = .{ .slot = slot + 1, .hash = x.hash() }, .observed_at_ms = 0 };
+                try d.advanceStateDownload();
+            }
+            if (case != .selected_first) {
+                try d.advanceStateHeal();
+                try std.testing.expectEqual(x.hash(), d.waiting_delta.?);
+            }
+            d.consensus_update.?.head.hash = y.hash();
+            try d.advanceConsensusTarget();
+            try f.accept(d.pending_eth_requests.pop().?, y);
+            if (case == .selected_first) {
+                try d.advanceStateHeal();
+                try std.testing.expectEqual(h.hash(), d.syncTarget().hash);
+                // No further consensus event. The existing update drives the retry.
+                try d.advanceConsensusTarget();
+                try f.accept(d.pending_eth_requests.pop().?, y);
+            }
+            try d.advanceStateDownload();
+            try std.testing.expectEqual(y.hash(), d.state_heal.?.next_pivot.hash());
+            try std.testing.expectError(error.StateViewUnavailable, f.views.acquire(x.hash(), x.state_root));
+        }
+        const file = try std.fmt.allocPrint(a, "db/{s}.rlp", .{std.fmt.bytesToHex(y.hash(), .lower)});
+        try f.dir.dir.writeFile(io, .{ .sub_path = file, .data = "bad" });
+        d.delta_retry = .fromNanoseconds(0);
+        try d.advanceStateHeal();
+        try std.testing.expectEqual(y.hash(), d.waiting_delta.?);
+        const delta = "FUL1".* ++ y.hash() ++ y.parent_hash ++ y.state_root ++ [_]u8{0xc0};
+        try f.dir.dir.writeFile(io, .{ .sub_path = file, .data = &delta });
+        d.delta_retry = .fromNanoseconds(0);
+        try d.advanceStateHeal();
+        try d.advanceStateHeal();
+        try std.testing.expectEqual(null, d.state_heal);
+        if (case == .incomplete) {
+            try std.testing.expectEqual(0, f.views.status().count);
+            try std.testing.expectEqual(d.consensus_update.?.anchor.execution_hash, d.desiredConsensusHash().?);
+        } else {
+            const view = try f.views.acquire(y.hash(), y.state_root);
+            view.deinit();
+            try std.testing.expectEqual(y.hash(), (try f.db.head()).hash);
+        }
+    }
 }

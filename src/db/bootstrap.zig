@@ -14,13 +14,17 @@ const tip_key = "bootstrap-authorized-tip-v1";
 /// anchor. The entire bounded extension must link to the prior bootstrap base.
 /// Persisting a tip authorizes only partial-state healing, never state reads.
 pub fn advance(store: *kv.Store, txn: kv.Transaction, allocator: std.mem.Allocator, expected_base: [32]u8, expected_tip: [32]u8, headers: []const types.BlockHeader) !void {
+    return advanceWithTransition(store, txn, allocator, expected_base, expected_tip, headers, false);
+}
+
+pub fn advanceWithTransition(store: *kv.Store, txn: kv.Transaction, allocator: std.mem.Allocator, expected_base: [32]u8, expected_tip: [32]u8, headers: []const types.BlockHeader, mainnet_transition: bool) !void {
     if (try snapshots.readCheckpoint(store, txn, allocator) != null) return error.StateAlreadyVerified;
     const selected = try branches.state(store, txn) orelse return error.IncompleteStateCheckpoint;
     if (!std.meta.eql(selected.base.hash(), expected_base) or !std.meta.eql(selected.head.hash(), expected_base))
         return error.BootstrapBranchMismatch;
     if (headers.len == 0 or headers.len > branches.extension_limit) return error.BootstrapAnchorGapTooLarge;
     if (!std.meta.eql(headers[headers.len - 1].hash(), expected_tip)) return error.BootstrapBranchMismatch;
-    for (headers) |header| if (header.slot_number == null or header.block_access_list_hash == null) return error.PostGloasRequired;
+    for (headers) |header| if ((header.slot_number == null or header.block_access_list_hash == null) and !(mainnet_transition and header.mainnetFuluSlot() != null)) return error.PostGloasRequired;
     try branches.select(store, txn, allocator, selected.head, headers);
     try store.table(txn, .state_meta).set(tip_key, &expected_tip, .Upsert);
 }
@@ -33,6 +37,10 @@ pub fn completeAdvance(store: *kv.Store, txn: kv.Transaction, allocator: std.mem
 }
 
 pub fn restart(store: *kv.Store, txn: kv.Transaction, allocator: std.mem.Allocator, expected: [32]u8) !types.BlockHeader {
+    return restartWithTransition(store, txn, allocator, expected, false);
+}
+
+pub fn restartWithTransition(store: *kv.Store, txn: kv.Transaction, allocator: std.mem.Allocator, expected: [32]u8, mainnet_transition: bool) !types.BlockHeader {
     if (try snapshots.readCheckpoint(store, txn, allocator) != null) return error.StateAlreadyVerified;
     const selected = try branches.state(store, txn) orelse return error.IncompleteStateCheckpoint;
     const header = selected.head;
@@ -41,7 +49,7 @@ pub fn restart(store: *kv.Store, txn: kv.Transaction, allocator: std.mem.Allocat
         const marker = try store.table(txn, .state_meta).get(tip_key) orelse return error.BootstrapBranchMismatch;
         if (!std.mem.eql(u8, marker, &expected)) return error.BootstrapBranchMismatch;
     }
-    if (header.slot_number == null or header.block_access_list_hash == null) return error.PostGloasRequired;
+    if ((header.slot_number == null or header.block_access_list_hash == null) and !(mainnet_transition and header.mainnetFuluSlot() != null)) return error.PostGloasRequired;
     // Range ingestion appends in key order. Replaying a full scan into partial
     // flat tables would violate that contract, so discard only unverified data.
     // All tables and the missing-checkpoint guard belong to this transaction;

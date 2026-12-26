@@ -48,6 +48,7 @@ pub const BuilderOptions = struct {
     blobs: bool,
     output_dir: ?[]const u8,
     every_slots: u16 = 1,
+    mainnet_transition: bool = false,
 };
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
 
@@ -77,7 +78,8 @@ const params = clap.parseParamsComptime(
     \\    --peer-cache          Reuse recent outbound signed peers in datadir (requires --shadow-state).
     \\    --shadow-state        Enable exact-parent state witness qualification.
     \\    --shadow-state-max-db-gib <str> Explicit shadow MDBX cap in GiB (1..256, mainnet up to 768; default 16; requires --shadow-state).
-    \\    --shadow-beacon-url <str> Follow a trusted local post-Gloas beacon node (requires --shadow-state).
+    \\    --shadow-beacon-url <str> Follow a trusted local beacon node (requires --shadow-state).
+    \\    --shadow-fulu-dir <str> Mainnet only. Preload verified state using local pre-Amsterdam deltas.
     \\    --public-intake-observer Observe independent public transaction hashes/times (requires --shadow-state; never feeds construction).
     \\    --native-builder       Run an embedded shadow constructor (requires a combined binary and trusted beacon; never publishes bids).
     \\    --native-builder-fee-recipient <str> Explicit execution fee recipient for shadow construction.
@@ -108,6 +110,7 @@ const Options = struct {
     shadow_state: bool,
     shadow_database_limit: isize,
     shadow_beacon_url: ?[]const u8,
+    shadow_fulu_dir: ?[]const u8,
     public_intake_observer: bool,
     native_builder: bool,
     builder_fee_recipient: u160,
@@ -147,6 +150,10 @@ const Options = struct {
             return error.ShadowStateRequired;
         if (res.args.@"public-intake-observer" != 0 and res.args.@"shadow-state" == 0)
             return error.ShadowStateRequired;
+        if (res.args.@"shadow-fulu-dir") |path| {
+            if (network != .mainnet or res.args.@"shadow-beacon-url" == null or !std.fs.path.isAbsolute(path))
+                return error.InvalidFuluSource;
+        }
         const native_builder = res.args.@"native-builder" != 0;
         if (native_builder and (res.args.@"shadow-state" == 0 or res.args.@"shadow-beacon-url" == null))
             return error.NativeBuilderRequiresTrustedState;
@@ -170,6 +177,7 @@ const Options = struct {
             .peer_cache = res.args.@"peer-cache" != 0,
             .shadow_state = res.args.@"shadow-state" != 0,
             .shadow_database_limit = shadow_database_limit,
+            .shadow_fulu_dir = res.args.@"shadow-fulu-dir",
             .shadow_beacon_url = res.args.@"shadow-beacon-url",
             .public_intake_observer = res.args.@"public-intake-observer" != 0,
             .config = switch (network) {
@@ -388,6 +396,7 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
             .blobs = opts.builder_blobs,
             .output_dir = opts.builder_output_dir,
             .every_slots = opts.builder_every_slots,
+            .mainnet_transition = opts.shadow_fulu_dir != null,
         });
     }
     defer if (comptime Builder != void) {
@@ -401,6 +410,8 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     }
     var public_driver: public_intake_peer.Driver = .{ .source = &public_source, .provider = &ethproto };
     if (opts.public_intake_observer or opts.native_builder) downloader.public_intake = &public_driver;
+    if (opts.shadow_fulu_dir) |path| downloader.fulu_dir = try std.Io.Dir.cwd().openDir(init.io, path, .{});
+    defer if (downloader.fulu_dir) |dir| dir.close(init.io);
     if (opts.shadow_state) try downloader.enableShadow(&snapshots, opts.shadow_beacon_url != null);
     var shadow_api: ShadowApi = .{ .snapshots = &snapshots, .eth = &eth_db };
     defer shadow_api.deinit(); // RPC futures below are cancelled and joined first.
@@ -412,7 +423,10 @@ fn runNode(init: std.process.Init, opts: Options, comptime Builder: type) !void 
     else
         null;
     defer if (tracker) |*t| t.deinit();
-    if (tracker) |*t| t.identity = consensus.Identity.forChain(opts.config.chain_id);
+    if (tracker) |*t| {
+        t.identity = consensus.Identity.forChain(opts.config.chain_id);
+        t.mainnet_transition = opts.shadow_fulu_dir != null;
+    }
     if (comptime Builder != void) {
         if (builder) |value| tracker.?.attributes_sink = value.attributesSink();
     }
