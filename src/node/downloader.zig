@@ -6484,3 +6484,75 @@ test "Hoodi existing checkpoints cannot use the initial parent wait exception" {
     try std.testing.expectEqual(h.f.parent.hash(), (try h.f.db.head()).hash);
     try std.testing.expectEqual(h.f.parent.hash(), h.f.snapshots.status().headers[0].hash());
 }
+
+test "mainnet transition authenticates Fulu, pauses on a missing delta and changes to committed BALs" {
+    const io = std.testing.io;
+    var f: BootstrapTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    f.cfg = @import("config.zig").mainnet_config;
+    const d = &f.downloader;
+    var path: [1024]u8 = undefined;
+    const len = try f.dir.dir.realPathFile(io, "db", &path);
+    d.fulu_dir = path[0..len];
+    var h = @import("config.zig").hoodi_config.genesis_header;
+    h.number = 24000000;
+    h.timestamp = consensus.Identity.mainnet.forkTime() - 24;
+    h.base_fee_per_gas = 1;
+    h.withdrawals_root = types.empty_root_hash;
+    h.excess_blob_gas = 0;
+    h.blob_gas_used = 0;
+    h.parent_beacon_block_root = @splat(1);
+    h.requests_hash = @splat(2);
+    h.state_root = types.empty_root_hash;
+    const slot = consensus.Identity.mainnet.firstSlot() - 2;
+    try std.testing.expectEqual(slot, try d.headerSlot(h));
+    try f.accept(try f.request(h, slot), h);
+    try std.testing.expectEqual(h.hash(), d.consensus_anchor.?.execution_hash);
+    try std.testing.expectEqual(0, f.views.status().count);
+    d.free_snap_requests.push(d.pending_snap_requests.pop().?);
+    try d.hashTrie(null, h.state_root);
+    try d.publishHashedState(h);
+    d.state.?.phase = .catchup;
+    d.state.?.account_fetch_head = std.math.maxInt(u256);
+    var child = h;
+    child.number += 1;
+    child.timestamp += 12;
+    child.parent_hash = h.hash();
+    var first = child;
+    first.number += 1;
+    first.timestamp += 12;
+    first.parent_hash = child.hash();
+    first.slot_number = slot + 2;
+    first.block_access_list_hash = @splat(3);
+    {
+        var owned: kv.OwnedTransaction = .{ .txn = try f.store.transaction_rw() };
+        defer owned.deinit();
+        try branches.select(&f.store, owned.txn, a, h, &.{ child, first });
+        try owned.commit();
+    }
+    try std.testing.expect(try d.startStateHeal(h, first));
+    try d.advanceStateHeal();
+    try std.testing.expect(!d.state_heal.?.bal_requested);
+    try std.testing.expectError(error.StateViewUnavailable, f.views.acquire(child.hash(), child.state_root));
+    var framed = std.array_list.Managed(u8).init(a);
+    try framed.appendSlice("FUL1");
+    try framed.appendSlice(&child.hash());
+    try framed.appendSlice(&child.parent_hash);
+    try framed.appendSlice(&child.state_root);
+    try framed.append(0xc0);
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, h, framed.items));
+    try std.testing.expectError(error.InvalidFuluDelta, Downloader.parseFuluDelta(a, first, framed.items));
+    const name = try std.fmt.allocPrint(a, "db/{s}.rlp", .{std.fmt.bytesToHex(child.hash(), .lower)});
+    try f.dir.dir.writeFile(io, .{ .sub_path = name, .data = framed.items });
+    d.waiting_delta = null;
+    try d.advanceStateHeal();
+    const view = try f.views.acquire(child.hash(), child.state_root);
+    defer view.deinit();
+    try std.testing.expectEqual(null, view.header.slot_number);
+    try d.advanceStateHeal();
+    const req = d.pending_eth_requests.pop().?;
+    try std.testing.expectEqual(first.hash(), req.msg.get_block_access_list.hashes[0]);
+    d.free_eth_requests.push(req);
+}

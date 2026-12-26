@@ -1196,3 +1196,19 @@ test "mainnet CL admission binds genesis, fork slot, chain and version" {
         try std.testing.expectError(error.MainnetForkMismatch, verifyIdentity(.mainnet, a, genesis, invalid));
     }
 }
+
+test "only verified Fulu mainnet snapshots opt in to preloading" {
+    const a = std.testing.allocator;
+    const slot = Identity.mainnet.firstSlot() - 1;
+    const block = "{\"version\":\"fulu\",\"execution_optimistic\":false,\"finalized\":true,\"data\":{\"message\":{\"slot\":\"16179199\",\"body\":{\"execution_payload\":{\"block_hash\":\"" ++ test_payload ++ "\",\"timestamp\":\"1800974411\"}}}}}";
+    const root: [32]u8 = @splat(1);
+    try std.testing.expectError(error.PostGloasRequired, finalizedParent(a, block, root, slot));
+    try std.testing.expectError(error.PostGloasRequired, anchorForFork(a, block, root, slot + 1, true));
+    const anchor = try anchorForFork(a, block, root, slot, true);
+    try std.testing.expectEqual(@as([32]u8, @splat(0x33)), anchor.execution_hash);
+    for ([_][2][]const u8{ .{ "false", "true" }, .{ "true", "false" }, .{ "1800974411", "1800974412" }, .{ "16179199", "16179198" } }) |pair| {
+        const bad = try std.mem.replaceOwned(u8, a, block, pair[0], pair[1]);
+        defer a.free(bad);
+        try std.testing.expectError(error.UnverifiedConsensusAnchor, anchorForFork(a, bad, root, slot, true));
+    }
+}
