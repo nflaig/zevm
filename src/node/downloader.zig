@@ -6156,8 +6156,7 @@ test "current head header hedge excludes scope and pool pressure without spendin
     try std.testing.expectEqual(0, d.consensus_header_budget.count);
     try std.testing.expectEqual(1, d.inflight_eth_requests.inner.len());
     try std.testing.expectEqual(null, try h.f.takeWrite());
-    const primary: *List(Request(eth.Message)).Node = @alignCast(@fieldParentPtr("node", d.inflight_eth_requests.inner.first.?));
-    primary.elem.bootstrap_identity = .mainnet;
+    primary.bootstrap_identity = .mainnet;
     d.hedgeConsensusHeader(&h.f.eth_provider, now, mono);
     try std.testing.expectEqual(1, d.consensus_header_budget.count);
     try std.testing.expectEqual(2, d.inflight_eth_requests.inner.len());
